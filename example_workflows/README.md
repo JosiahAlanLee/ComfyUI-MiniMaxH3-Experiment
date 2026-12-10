@@ -75,6 +75,28 @@ Reference-time curves change the supplied reference tensor along time. They do
 not guarantee that generated events occur at the same times. Neither example
 performs semantic token alignment or motion matching between input clips.
 
+## AnimateDiff V2 LoRA
+
+`H3_AnimateDiff_Lora_Basic_Workflow.json` pairs the
+[AnimateDiff V2 768 LoRA](https://huggingface.co/kentskooking/MiniMax-H3-AnimateDiff-LoRAs)
+(`H3_AnimateDiff_V2_768.safetensors`) with `H3ExperimentsBypassLoRA` (BF16
+bypass onto `minimax_h3_fl2va_pruned_int8_convrot.safetensors`),
+`H3ExperimentsCustomSigmas`, `H3ExperimentsVideoLength`, and core
+`ResolutionSelector`. Embedded note cards provide direct model links, usage
+instructions, and a resolution/frame-count reference.
+
+- Starts in T2V mode at `21:9` (`0.4 MP`, `992 x 416`), `124` frames (`5.17s`),
+  `T2V - Safest (shift 8, denoise 0.85)`, and `8` steps with the 8-step FL2V
+  Turbo LoRA (bypass `LoraLoaderModelOnly` and raise steps to `20–28` for
+  full-step sampling).
+- Start prompts with `AnimateDiff, ` (capitalized, including the trailing comma
+  and space) for full motion strength.
+- For I2V or FLF2V, unbypass `First Frame (Optional)` and/or `Last Frame
+  (Optional)`, connect them to `MiniMaxH3ImageToVideo`, and switch
+  `H3ExperimentsCustomSigmas` to `I2V - Safe Surreal (shift 8, 1.0 anchor)`.
+- Needs only this pack; `ModelPreviewOverrideKJ` (`ComfyUI-KJNodes` +
+  `taeh3.safetensors`) is optional and can be bypassed or deleted.
+
 ## Model selections
 
 These are the filenames saved in the examples. Select equivalent files from
@@ -85,6 +107,7 @@ LoRAs matched; the examples do not download missing models.
 | --- | --- | --- |
 | Concentric FL2VA model | `models/diffusion_models` | `minimax_h3_fl2va_pruned_int8_convrot.safetensors` |
 | Concentric eight-step LoRA | `models/loras` | `minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors` |
+| AnimateDiff V2 motion LoRA | `models/loras` | `H3_AnimateDiff_V2_768.safetensors` |
 | Omni Ref2VA model | `models/diffusion_models` | `minimax_h3_ref2va_pruned_nvfp4.safetensors` |
 | Omni eight-step LoRA | `models/loras` | `minimax_h3_ref2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors` |
 | H3 Qwen3-VL encoder | `models/text_encoders` | `qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors` |

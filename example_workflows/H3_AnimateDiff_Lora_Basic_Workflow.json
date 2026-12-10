@@ -1,0 +1,1877 @@
+{
+  "id": "11cdff17-1d45-412f-9189-72e5193dec7c",
+  "revision": 0,
+  "last_node_id": 53,
+  "last_link_id": 128,
+  "nodes": [
+    {
+      "id": 1,
+      "type": "UNETLoader",
+      "pos": [
+        589.9048550693891,
+        700.1981196527023
+      ],
+      "size": [
+        490,
+        125
+      ],
+      "flags": {},
+      "order": 0,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "MODEL",
+          "type": "MODEL",
+          "links": [
+            96
+          ]
+        }
+      ],
+      "title": "UNETLoader",
+      "properties": {
+        "Node name for S&R": "UNETLoader",
+        "cnr_id": "comfy-core",
+        "models": [
+          {
+            "name": "minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+            "url": "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+            "directory": "diffusion_models"
+          }
+        ]
+      },
+      "widgets_values": [
+        "minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+        "default"
+      ],
+      "widgets_values_named": {
+        "unet_name": "minimax_h3_fl2va_pruned_int8_convrot.safetensors",
+        "weight_dtype": "default"
+      }
+    },
+    {
+      "id": 3,
+      "type": "LoraLoaderModelOnly",
+      "pos": [
+        588.0291606249447,
+        1004.0564529860309
+      ],
+      "size": [
+        490,
+        110
+      ],
+      "flags": {},
+      "order": 8,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "model",
+          "type": "MODEL",
+          "link": 115
+        }
+      ],
+      "outputs": [
+        {
+          "name": "MODEL",
+          "type": "MODEL",
+          "links": [
+            101
+          ]
+        }
+      ],
+      "title": "LoraLoaderModelOnly",
+      "properties": {
+        "Node name for S&R": "LoraLoaderModelOnly",
+        "cnr_id": "comfy-core",
+        "models": [
+          {
+            "name": "minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors",
+            "url": "https://huggingface.co/lightx2v/Minimax-h3-Turbo/resolve/main/minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors",
+            "directory": "loras"
+          }
+        ]
+      },
+      "widgets_values": [
+        "minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors",
+        1
+      ],
+      "widgets_values_named": {
+        "lora_name": "minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors",
+        "strength_model": 1
+      }
+    },
+    {
+      "id": 4,
+      "type": "MiniMaxH3SigmaShift",
+      "pos": [
+        585.8367995138336,
+        1171.3633974304742
+      ],
+      "size": [
+        490,
+        112
+      ],
+      "flags": {},
+      "order": 9,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "model",
+          "type": "MODEL",
+          "link": 101
+        },
+        {
+          "name": "shift_video",
+          "type": "FLOAT",
+          "widget": {
+            "name": "shift_video"
+          },
+          "link": 107
+        },
+        {
+          "name": "shift_audio",
+          "type": "FLOAT",
+          "widget": {
+            "name": "shift_audio"
+          },
+          "link": 108
+        }
+      ],
+      "outputs": [
+        {
+          "name": "MODEL",
+          "type": "MODEL",
+          "links": [
+            61
+          ]
+        }
+      ],
+      "title": "MiniMaxH3SigmaShift",
+      "properties": {
+        "Node name for S&R": "MiniMaxH3SigmaShift",
+        "cnr_id": "comfy-core"
+      },
+      "widgets_values": [
+        12,
+        3
+      ],
+      "widgets_values_named": {
+        "shift_video": 12,
+        "shift_audio": 3
+      }
+    },
+    {
+      "id": 7,
+      "type": "RandomNoise",
+      "pos": [
+        591.7013888889325,
+        351.2430555555215
+      ],
+      "size": [
+        263.8888888888921,
+        98.27777777777874
+      ],
+      "flags": {},
+      "order": 1,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "NOISE",
+          "type": "NOISE",
+          "links": [
+            117
+          ]
+        }
+      ],
+      "title": "Seed",
+      "properties": {
+        "Node name for S&R": "RandomNoise",
+        "cnr_id": "comfy-core"
+      },
+      "widgets_values": [
+        907947809287202,
+        "fixed"
+      ],
+      "widgets_values_named": {
+        "noise_seed": 907947809287202,
+        "control_after_generate": "fixed"
+      }
+    },
+    {
+      "id": 11,
+      "type": "H3ExperimentsVideoLength",
+      "pos": [
+        590.5038523381442,
+        194.405381007701
+      ],
+      "size": [
+        265.62860005008235,
+        102
+      ],
+      "flags": {},
+      "order": 2,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "frames",
+          "type": "INT",
+          "links": [
+            32
+          ]
+        },
+        {
+          "name": "seconds",
+          "type": "FLOAT",
+          "links": []
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "H3ExperimentsVideoLength",
+        "cnr_id": "comfyui-minimaxh3-experiments",
+        "aux_id": "Kentskooking/ComfyUI-MiniMaxH3-Experiment",
+        "ver": "0.1.1"
+      },
+      "widgets_values": [
+        124,
+        5.166666666666667
+      ],
+      "widgets_values_named": {
+        "frames": 124,
+        "seconds": 5.166666666666667
+      }
+    },
+    {
+      "id": 12,
+      "type": "ResolutionSelector",
+      "pos": [
+        591.023559458275,
+        -11.614049586695764
+      ],
+      "size": [
+        260.0911434024912,
+        150
+      ],
+      "flags": {},
+      "order": 3,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "width",
+          "type": "INT",
+          "links": [
+            30
+          ]
+        },
+        {
+          "name": "height",
+          "type": "INT",
+          "links": [
+            31
+          ]
+        }
+      ],
+      "title": "Resolution",
+      "properties": {
+        "Node name for S&R": "ResolutionSelector",
+        "cnr_id": "comfy-core"
+      },
+      "widgets_values": [
+        "21:9 (Ultrawide)",
+        0.4,
+        32
+      ],
+      "widgets_values_named": {
+        "aspect_ratio": "21:9 (Ultrawide)",
+        "megapixels": 0.4,
+        "multiple": 32
+      }
+    },
+    {
+      "id": 20,
+      "type": "SaveVideo",
+      "pos": [
+        2475.013500100201,
+        -163.89305700513486
+      ],
+      "size": [
+        633,
+        707.3616111111457
+      ],
+      "flags": {},
+      "order": 10,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "video",
+          "type": "VIDEO",
+          "link": 125
+        }
+      ],
+      "outputs": [
+        {
+          "name": "video",
+          "type": "VIDEO",
+          "links": []
+        }
+      ],
+      "title": "SaveVideo",
+      "properties": {
+        "Node name for S&R": "SaveVideo",
+        "cnr_id": "comfy-core"
+      },
+      "widgets_values": [
+        "video/MiniMax_AD-LoRa_",
+        "mp4",
+        "h264",
+        "auto",
+        "auto"
+      ],
+      "widgets_values_named": {
+        "filename_prefix": "video/MiniMax_AD-LoRa_",
+        "format": "mp4",
+        "format.codec": "h264",
+        "format.codec.encoding": "auto",
+        "codec": "auto"
+      }
+    },
+    {
+      "id": 23,
+      "type": "ModelPreviewOverrideKJ",
+      "pos": [
+        1864.8879196654036,
+        177.22106612438884
+      ],
+      "size": [
+        249.5,
+        495.72548438362276
+      ],
+      "flags": {},
+      "order": 11,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "model",
+          "type": "MODEL",
+          "link": 61
+        },
+        {
+          "name": "vae",
+          "shape": 7,
+          "type": "VAE",
+          "link": 123
+        }
+      ],
+      "outputs": [
+        {
+          "name": "MODEL",
+          "type": "MODEL",
+          "links": [
+            120
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "ModelPreviewOverrideKJ",
+        "cnr_id": "comfyui-kjnodes",
+        "aux_id": "kijai/ComfyUI-KJNodes",
+        "ver": "1.5.0"
+      },
+      "widgets_values": [
+        640,
+        75,
+        true,
+        124,
+        24,
+        "taeh3.safetensors",
+        ""
+      ],
+      "widgets_values_named": {
+        "max_resolution": 640,
+        "jpeg_quality": 75,
+        "suppress_default_preview": true,
+        "preview_frames": 124,
+        "preview_fps": 24,
+        "tiny_vae": "taeh3.safetensors",
+        "preview": ""
+      }
+    },
+    {
+      "id": 27,
+      "type": "MiniMaxH3ImageToVideo",
+      "pos": [
+        1264.8741533777577,
+        -218.9291068875875
+      ],
+      "size": [
+        431.3888888888873,
+        546.7361111110979
+      ],
+      "flags": {
+        "collapsed": false
+      },
+      "order": 12,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "clip",
+          "type": "CLIP",
+          "link": 122
+        },
+        {
+          "name": "vae",
+          "type": "VAE",
+          "link": 124
+        },
+        {
+          "name": "first_frame",
+          "shape": 7,
+          "type": "IMAGE",
+          "link": null
+        },
+        {
+          "name": "last_frame",
+          "shape": 7,
+          "type": "IMAGE",
+          "link": null
+        },
+        {
+          "name": "width",
+          "type": "INT",
+          "widget": {
+            "name": "width"
+          },
+          "link": 30
+        },
+        {
+          "name": "height",
+          "type": "INT",
+          "widget": {
+            "name": "height"
+          },
+          "link": 31
+        },
+        {
+          "name": "length",
+          "type": "INT",
+          "widget": {
+            "name": "length"
+          },
+          "link": 32
+        }
+      ],
+      "outputs": [
+        {
+          "name": "positive",
+          "type": "CONDITIONING",
+          "links": [
+            121
+          ]
+        },
+        {
+          "name": "LATENT",
+          "type": "LATENT",
+          "links": [
+            119
+          ]
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "MiniMaxH3ImageToVideo",
+        "cnr_id": "comfy-core"
+      },
+      "widgets_values": [
+        "AnimateDiff, \n\nA frantic handheld camera jolts forward and arcs tightly around a pale young woman kneeling in turmoil on the gray floor of a dimly lit, grainy retro office, her upper torso and shoulders surrealistically fused inside the bulky, pale mint-green metal chassis and exposed silver mechanical carriage of a giant vintage typewriter. Struggling violently beneath the heavy, rattling machinery strapped over her back, she lunges and shifts her weight on her knees, her sheer dark stockings scraping across the floor and her glossy red satin skirt covered in white polka dots twisting chaotically with each desperate movement. Bare arms trembling beneath wisps of sheer white ruffled shoulder trim, her ring-adorned hands with bright red-painted fingernails slam and scrabble erratically across the rows of dark round keys of a matching pale mint-green vintage typewriter resting on the floor in front of her, jostling the heavy machine sideways as mechanical bars clatter and jam. Her head, angled sharply sideways and nearly upside down beneath the open metallic cavity of the typewriter shell, whips back and forth in rising panic, tossing her short, wavy blonde curls as her wide, disoriented eyes ringed in heavy, theatrical emerald-green circular eyeshadow dart wildly toward and away from the lens. Rosy blushed cheeks flush under the sickly greenish-yellow glare of flickering overhead fluorescent lights while her glossy crimson-red lips part in breathless confusion, the camera pushing erratically inward and whipping around her struggling form with restless handheld instability as gray metal filing cabinets, stacked archive boxes, and cluttered desks blur past in the claustrophobic, vintage 1970s film-grain haze while her frantic typing and mechanical thrashing escalate without relief.\n",
+        1344,
+        768,
+        124
+      ],
+      "widgets_values_named": {
+        "prompt": "AnimateDiff, \n\nA frantic handheld camera jolts forward and arcs tightly around a pale young woman kneeling in turmoil on the gray floor of a dimly lit, grainy retro office, her upper torso and shoulders surrealistically fused inside the bulky, pale mint-green metal chassis and exposed silver mechanical carriage of a giant vintage typewriter. Struggling violently beneath the heavy, rattling machinery strapped over her back, she lunges and shifts her weight on her knees, her sheer dark stockings scraping across the floor and her glossy red satin skirt covered in white polka dots twisting chaotically with each desperate movement. Bare arms trembling beneath wisps of sheer white ruffled shoulder trim, her ring-adorned hands with bright red-painted fingernails slam and scrabble erratically across the rows of dark round keys of a matching pale mint-green vintage typewriter resting on the floor in front of her, jostling the heavy machine sideways as mechanical bars clatter and jam. Her head, angled sharply sideways and nearly upside down beneath the open metallic cavity of the typewriter shell, whips back and forth in rising panic, tossing her short, wavy blonde curls as her wide, disoriented eyes ringed in heavy, theatrical emerald-green circular eyeshadow dart wildly toward and away from the lens. Rosy blushed cheeks flush under the sickly greenish-yellow glare of flickering overhead fluorescent lights while her glossy crimson-red lips part in breathless confusion, the camera pushing erratically inward and whipping around her struggling form with restless handheld instability as gray metal filing cabinets, stacked archive boxes, and cluttered desks blur past in the claustrophobic, vintage 1970s film-grain haze while her frantic typing and mechanical thrashing escalate without relief.\n",
+        "width": 1344,
+        "height": 768,
+        "length": 124
+      }
+    },
+    {
+      "id": 28,
+      "type": "LoadImage",
+      "pos": [
+        972.2008641309639,
+        -182.35943144095853
+      ],
+      "size": [
+        220,
+        326
+      ],
+      "flags": {},
+      "order": 4,
+      "mode": 4,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "links": []
+        },
+        {
+          "name": "MASK",
+          "type": "MASK",
+          "links": null
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "LoadImage",
+        "cnr_id": "comfy-core"
+      },
+      "widgets_values": [
+        "",
+        "image"
+      ],
+      "widgets_values_named": {
+        "image": "",
+        "upload": "image"
+      },
+      "title": "First Frame (Optional)"
+    },
+    {
+      "id": 42,
+      "type": "H3ExperimentsCustomSigmas",
+      "pos": [
+        586.4332025202121,
+        -184.23474672918834
+      ],
+      "size": [
+        270,
+        122
+      ],
+      "flags": {},
+      "order": 5,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "sigmas",
+          "type": "SIGMAS",
+          "links": [
+            118
+          ]
+        },
+        {
+          "name": "shift_video",
+          "type": "FLOAT",
+          "links": [
+            107
+          ]
+        },
+        {
+          "name": "shift_audio",
+          "type": "FLOAT",
+          "links": [
+            108
+          ]
+        }
+      ],
+      "title": "H3ExperimentsCustomSigmas",
+      "properties": {
+        "Node name for S&R": "H3ExperimentsCustomSigmas",
+        "cnr_id": "comfyui-minimaxh3-experiments",
+        "aux_id": "Kentskooking/ComfyUI-MiniMaxH3-Experiment",
+        "ver": "0.1.1"
+      },
+      "widgets_values": [
+        "T2V - Safest (shift 8, denoise 0.85)",
+        8
+      ],
+      "widgets_values_named": {
+        "preset": "T2V - Safest (shift 8, denoise 0.85)",
+        "steps": 8
+      }
+    },
+    {
+      "id": 43,
+      "type": "LoadImage",
+      "pos": [
+        972.068749838368,
+        185.64908899296358
+      ],
+      "size": [
+        220,
+        326
+      ],
+      "flags": {},
+      "order": 6,
+      "mode": 4,
+      "inputs": [],
+      "outputs": [
+        {
+          "name": "IMAGE",
+          "type": "IMAGE",
+          "links": []
+        },
+        {
+          "name": "MASK",
+          "type": "MASK",
+          "links": []
+        }
+      ],
+      "properties": {
+        "Node name for S&R": "LoadImage",
+        "cnr_id": "comfy-core"
+      },
+      "widgets_values": [
+        "",
+        "image"
+      ],
+      "widgets_values_named": {
+        "image": "",
+        "upload": "image"
+      },
+      "title": "Last Frame (Optional)"
+    },
+    {
+      "id": 48,
+      "type": "H3ExperimentsBypassLoRA",
+      "pos": [
+        592.1025920342637,
+        873.3423381005629
+      ],
+      "size": [
+        493.4296090277562,
+        82
+      ],
+      "flags": {},
+      "order": 7,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "model",
+          "type": "MODEL",
+          "link": 96
+        }
+      ],
+      "outputs": [
+        {
+          "name": "MODEL",
+          "type": "MODEL",
+          "links": [
+            115
+          ]
+        }
+      ],
+      "title": "H3ExperimentsBypassLoRA",
+      "properties": {
+        "Node name for S&R": "H3ExperimentsBypassLoRA",
+        "cnr_id": "comfyui-minimaxh3-experiments",
+        "aux_id": "Kentskooking/ComfyUI-MiniMaxH3-Experiment",
+        "ver": "0.1.1",
+        "models": [
+          {
+            "name": "H3_AnimateDiff_V2_768.safetensors",
+            "url": "https://huggingface.co/kentskooking/MiniMax-H3-AnimateDiff-LoRAs/resolve/main/H3_AnimateDiff_V2_768.safetensors",
+            "directory": "loras"
+          }
+        ]
+      },
+      "widgets_values": [
+        "H3_AnimateDiff_V2_768.safetensors",
+        1
+      ],
+      "widgets_values_named": {
+        "lora_name": "H3_AnimateDiff_V2_768.safetensors",
+        "strength_model": 1
+      }
+    },
+    {
+      "id": 50,
+      "type": "2656349f-94f6-41bb-878d-ffb959d4c671",
+      "pos": [
+        1866.4595682307413,
+        -137.58049645826546
+      ],
+      "size": [
+        491.2213039485491,
+        190.81542699724434
+      ],
+      "flags": {},
+      "order": 13,
+      "mode": 0,
+      "inputs": [
+        {
+          "name": "noise",
+          "type": "NOISE",
+          "link": 117
+        },
+        {
+          "name": "sigmas",
+          "type": "SIGMAS",
+          "link": 118
+        },
+        {
+          "name": "latent_image",
+          "type": "LATENT",
+          "link": 119
+        },
+        {
+          "name": "model",
+          "type": "MODEL",
+          "link": 120
+        },
+        {
+          "name": "conditioning",
+          "type": "CONDITIONING",
+          "link": 121
+        },
+        {
+          "label": "clip_loader",
+          "name": "clip_name",
+          "type": "COMBO",
+          "widget": {
+            "name": "clip_name"
+          },
+          "link": null
+        },
+        {
+          "label": "vae_H3",
+          "name": "vae_name",
+          "type": "COMBO",
+          "widget": {
+            "name": "vae_name"
+          },
+          "link": null
+        },
+        {
+          "label": "audio_vae_H3",
+          "name": "vae_name_1",
+          "type": "COMBO",
+          "widget": {
+            "name": "vae_name_1"
+          },
+          "link": null
+        }
+      ],
+      "outputs": [
+        {
+          "name": "CLIP",
+          "type": "CLIP",
+          "links": [
+            122
+          ]
+        },
+        {
+          "name": "VAE",
+          "type": "VAE",
+          "links": [
+            123,
+            124
+          ]
+        },
+        {
+          "name": "VIDEO",
+          "type": "VIDEO",
+          "links": [
+            125
+          ]
+        }
+      ],
+      "properties": {
+        "previewExposures": []
+      },
+      "widgets_values": [
+        "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+        "minimax_h3_video_vae_int8_convrot.safetensors",
+        "minimax_h3_audio_vae_fp32.safetensors"
+      ],
+      "widgets_values_named": {
+        "clip_name": "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+        "vae_name": "minimax_h3_video_vae_int8_convrot.safetensors",
+        "vae_name_1": "minimax_h3_audio_vae_fp32.safetensors"
+      }
+    },
+    {
+      "id": 51,
+      "type": "MarkdownNote",
+      "pos": [
+        -560,
+        -254
+      ],
+      "size": [
+        520,
+        720
+      ],
+      "flags": {},
+      "order": 14,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [],
+      "title": "Note: Model Links & Custom Nodes",
+      "properties": {},
+      "widgets_values": [
+        "## Model Links & Custom Nodes\n\nGuide: [Subgraph](https://docs.comfy.org/interface/features/subgraph) | Open-Source Training Kit: [MiniMax-H3-AnimateDiff-V2-Source](https://huggingface.co/kentskooking/MiniMax-H3-AnimateDiff-V2-Source)\n\n### Custom Nodes\n\n- **Required:** [MiniMax H3 Experiments](https://github.com/Kentskooking/ComfyUI-MiniMaxH3-Experiment) — ComfyUI Manager: `comfyui-minimaxh3-experiments` (`H3ExperimentsBypassLoRA`, `H3ExperimentsCustomSigmas`, `H3ExperimentsVideoLength`)\n- **Optional (Live Preview):** [ComfyUI-KJNodes](https://github.com/kijai/ComfyUI-KJNodes) — ComfyUI Manager: `comfyui-kjnodes` (for `ModelPreviewOverrideKJ`; you can bypass or delete that node if you don't use it)\n\n### Model Downloads\n\n**loras**\n- AnimateDiff V2: [H3_AnimateDiff_V2_768.safetensors](https://huggingface.co/kentskooking/MiniMax-H3-AnimateDiff-LoRAs/resolve/main/H3_AnimateDiff_V2_768.safetensors) (94.6 MB)\n- 8-step Turbo: [minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors](https://huggingface.co/lightx2v/Minimax-h3-Turbo/resolve/main/minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors) (1.82 GB)\n\n**diffusion_models**\n- [minimax_h3_fl2va_pruned_int8_convrot.safetensors](https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors) (19.53 GB)\n\n**text_encoders**\n- [qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors](https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors) (14.61 GB)\n\n**vae**\n- [minimax_h3_video_vae_int8_convrot.safetensors](https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/vae/minimax_h3_video_vae_int8_convrot.safetensors) (2.62 GB)\n- [minimax_h3_audio_vae_fp32.safetensors](https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/vae/minimax_h3_audio_vae_fp32.safetensors) (577.2 MB)\n\n**vae_approx *(optional — for KJNodes live preview)***\n- [taeh3.safetensors](https://huggingface.co/OzzyGT/taeh3/resolve/main/taeh3.safetensors) (22.7 MB) — or set `tiny_vae` to `none`\n\n### Model Storage Location\n\n```\n📂 ComfyUI/\n└── 📂 models/\n    ├── 📂 diffusion_models/\n    │   └── minimax_h3_fl2va_pruned_int8_convrot.safetensors\n    ├── 📂 text_encoders/\n    │   └── qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors\n    ├── 📂 vae/\n    │   ├── minimax_h3_video_vae_int8_convrot.safetensors\n    │   └── minimax_h3_audio_vae_fp32.safetensors\n    ├── 📂 loras/\n    │   ├── H3_AnimateDiff_V2_768.safetensors\n    │   └── minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors\n    └── 📂 vae_approx/  (optional)\n        └── taeh3.safetensors\n```"
+      ],
+      "widgets_values_named": {
+        "text": "## Model Links & Custom Nodes\n\nGuide: [Subgraph](https://docs.comfy.org/interface/features/subgraph) | Open-Source Training Kit: [MiniMax-H3-AnimateDiff-V2-Source](https://huggingface.co/kentskooking/MiniMax-H3-AnimateDiff-V2-Source)\n\n### Custom Nodes\n\n- **Required:** [MiniMax H3 Experiments](https://github.com/Kentskooking/ComfyUI-MiniMaxH3-Experiment) — ComfyUI Manager: `comfyui-minimaxh3-experiments` (`H3ExperimentsBypassLoRA`, `H3ExperimentsCustomSigmas`, `H3ExperimentsVideoLength`)\n- **Optional (Live Preview):** [ComfyUI-KJNodes](https://github.com/kijai/ComfyUI-KJNodes) — ComfyUI Manager: `comfyui-kjnodes` (for `ModelPreviewOverrideKJ`; you can bypass or delete that node if you don't use it)\n\n### Model Downloads\n\n**loras**\n- AnimateDiff V2: [H3_AnimateDiff_V2_768.safetensors](https://huggingface.co/kentskooking/MiniMax-H3-AnimateDiff-LoRAs/resolve/main/H3_AnimateDiff_V2_768.safetensors) (94.6 MB)\n- 8-step Turbo: [minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors](https://huggingface.co/lightx2v/Minimax-h3-Turbo/resolve/main/minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors) (1.82 GB)\n\n**diffusion_models**\n- [minimax_h3_fl2va_pruned_int8_convrot.safetensors](https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/diffusion_models/minimax_h3_fl2va_pruned_int8_convrot.safetensors) (19.53 GB)\n\n**text_encoders**\n- [qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors](https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors) (14.61 GB)\n\n**vae**\n- [minimax_h3_video_vae_int8_convrot.safetensors](https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/vae/minimax_h3_video_vae_int8_convrot.safetensors) (2.62 GB)\n- [minimax_h3_audio_vae_fp32.safetensors](https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/vae/minimax_h3_audio_vae_fp32.safetensors) (577.2 MB)\n\n**vae_approx *(optional — for KJNodes live preview)***\n- [taeh3.safetensors](https://huggingface.co/OzzyGT/taeh3/resolve/main/taeh3.safetensors) (22.7 MB) — or set `tiny_vae` to `none`\n\n### Model Storage Location\n\n```\n📂 ComfyUI/\n└── 📂 models/\n    ├── 📂 diffusion_models/\n    │   └── minimax_h3_fl2va_pruned_int8_convrot.safetensors\n    ├── 📂 text_encoders/\n    │   └── qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors\n    ├── 📂 vae/\n    │   ├── minimax_h3_video_vae_int8_convrot.safetensors\n    │   └── minimax_h3_audio_vae_fp32.safetensors\n    ├── 📂 loras/\n    │   ├── H3_AnimateDiff_V2_768.safetensors\n    │   └── minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors\n    └── 📂 vae_approx/  (optional)\n        └── taeh3.safetensors\n```"
+      },
+      "color": "#222",
+      "bgcolor": "#000"
+    },
+    {
+      "id": 52,
+      "type": "MarkdownNote",
+      "pos": [
+        0,
+        -254
+      ],
+      "size": [
+        520,
+        580
+      ],
+      "flags": {},
+      "order": 15,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [],
+      "title": "Note: AnimateDiff V2 Instructions",
+      "properties": {},
+      "widgets_values": [
+        "## AnimateDiff V2 Instructions\n\nSurreal AnimateDiff morphing motion trained to preserve MiniMax H3's natural photorealism (real skin, lighting, and camera feel without waxy drift).\n\n### 1. Required Trigger\n- Start your prompt with **`AnimateDiff, `** (capitalized, **with the trailing comma + space**) for full motion strength.\n\n### 2. T2V vs I2V / FLF2V\n- **T2V (default as loaded):** Leave both `Optional Images` nodes bypassed and disconnected, with `H3ExperimentsCustomSigmas` set to **`T2V - Safest (shift 8, denoise 0.85)`**.\n- **I2V / FLF2V:** Unbypass `First Frame (Optional)` and/or `Last Frame (Optional)`, load your image(s), connect to `first_frame` / `last_frame` on `MiniMaxH3ImageToVideo`, and switch `H3ExperimentsCustomSigmas` to **`I2V - Safe Surreal (shift 8, 1.0 anchor)`**.\n\n### 3. LoRA Strength & Bypass Loader\n- Set `H3ExperimentsBypassLoRA` strength to **`1.0` – `1.5`** (`1.0` default).\n- **Why Bypass LoRA:** Standard weight merging + requantization onto `INT8 ConvRot` / `NVFP4` loses fine attention LoRA signal. `H3ExperimentsBypassLoRA` runs cleanly in BF16 bypass mode alongside quantized weights.\n\n### 4. Sigmas & 8-Step Turbo vs Full Steps\n- **`T2V - Safest`** is the recommended sweet spot for V2; aggressive presets like `T2V - Max Surreal` can overcook.\n- **8-step Turbo (default):** Keep `LoraLoaderModelOnly` active and `steps = 8` on `H3ExperimentsCustomSigmas`.\n- **Full-step sampling:** Bypass `LoraLoaderModelOnly` and raise `steps` to **`20` – `28`** on `H3ExperimentsCustomSigmas`.\n\n### 5. Optional Live Preview\n- `ModelPreviewOverrideKJ` shows animated step previews using `taeh3.safetensors`. If you don't use `ComfyUI-KJNodes`, simply bypass or delete it and connect `MiniMaxH3SigmaShift` directly to `Sample & Decode (MiniMax H3)`."
+      ],
+      "widgets_values_named": {
+        "text": "## AnimateDiff V2 Instructions\n\nSurreal AnimateDiff morphing motion trained to preserve MiniMax H3's natural photorealism (real skin, lighting, and camera feel without waxy drift).\n\n### 1. Required Trigger\n- Start your prompt with **`AnimateDiff, `** (capitalized, **with the trailing comma + space**) for full motion strength.\n\n### 2. T2V vs I2V / FLF2V\n- **T2V (default as loaded):** Leave both `Optional Images` nodes bypassed and disconnected, with `H3ExperimentsCustomSigmas` set to **`T2V - Safest (shift 8, denoise 0.85)`**.\n- **I2V / FLF2V:** Unbypass `First Frame (Optional)` and/or `Last Frame (Optional)`, load your image(s), connect to `first_frame` / `last_frame` on `MiniMaxH3ImageToVideo`, and switch `H3ExperimentsCustomSigmas` to **`I2V - Safe Surreal (shift 8, 1.0 anchor)`**.\n\n### 3. LoRA Strength & Bypass Loader\n- Set `H3ExperimentsBypassLoRA` strength to **`1.0` – `1.5`** (`1.0` default).\n- **Why Bypass LoRA:** Standard weight merging + requantization onto `INT8 ConvRot` / `NVFP4` loses fine attention LoRA signal. `H3ExperimentsBypassLoRA` runs cleanly in BF16 bypass mode alongside quantized weights.\n\n### 4. Sigmas & 8-Step Turbo vs Full Steps\n- **`T2V - Safest`** is the recommended sweet spot for V2; aggressive presets like `T2V - Max Surreal` can overcook.\n- **8-step Turbo (default):** Keep `LoraLoaderModelOnly` active and `steps = 8` on `H3ExperimentsCustomSigmas`.\n- **Full-step sampling:** Bypass `LoraLoaderModelOnly` and raise `steps` to **`20` – `28`** on `H3ExperimentsCustomSigmas`.\n\n### 5. Optional Live Preview\n- `ModelPreviewOverrideKJ` shows animated step previews using `taeh3.safetensors`. If you don't use `ComfyUI-KJNodes`, simply bypass or delete it and connect `MiniMaxH3SigmaShift` directly to `Sample & Decode (MiniMax H3)`."
+      },
+      "color": "#222",
+      "bgcolor": "#000"
+    },
+    {
+      "id": 53,
+      "type": "MarkdownNote",
+      "pos": [
+        0,
+        366
+      ],
+      "size": [
+        520,
+        620
+      ],
+      "flags": {},
+      "order": 16,
+      "mode": 0,
+      "inputs": [],
+      "outputs": [],
+      "title": "Note: Size Settings Reference",
+      "properties": {},
+      "widgets_values": [
+        "## Size & Length Reference\n\n### ResolutionSelector (`multiple = 32`)\n\nH3's native canvas uses a `768px` short edge capped at `768 × 1344` (`~0.98 MP`), rounded to multiples of `32`.\n\n| megapixels | 16:9 (Widescreen) | 21:9 (Ultrawide) |\n| ---: | :---: | :---: |\n| `0.2` | `608 × 352` | `704 × 288` |\n| `0.3` | `736 × 416` | `864 × 352` |\n| **`0.4`** *(draft default)* | `864 × 480` | **`992 × 416`** |\n| `0.5` | `960 × 544` | `1120 × 480` |\n| `0.6` | `1056 × 608` | `1216 × 512` |\n| `0.7` | `1152 × 640` | `1312 × 576` |\n| `0.8` | `1216 × 672` | `1408 × 608` |\n| `0.9` | `1280 × 736` | `1472 × 640` |\n| **`0.98`** *(official 768p)* | **`1344 × 768`** | **`1536 × 672`** |\n\n### Video Length (`17k + 5` grid @ 24 fps)\n\n`H3ExperimentsVideoLength` snaps cleanly to valid H3 frame counts (trained range `~124 – 362` frames):\n\n| Frames | Duration | Frames | Duration |\n| ---: | ---: | ---: | ---: |\n| `56` | `2.33s` | `192` | `8.00s` |\n| `90` | `3.75s` | `243` | `10.12s` |\n| `107` | `4.46s` | `294` | `12.25s` |\n| **`124`** *(default)* | **`5.17s`** | `345` | `14.38s` |\n| `175` | `7.29s` | `362` | `15.08s` |"
+      ],
+      "widgets_values_named": {
+        "text": "## Size & Length Reference\n\n### ResolutionSelector (`multiple = 32`)\n\nH3's native canvas uses a `768px` short edge capped at `768 × 1344` (`~0.98 MP`), rounded to multiples of `32`.\n\n| megapixels | 16:9 (Widescreen) | 21:9 (Ultrawide) |\n| ---: | :---: | :---: |\n| `0.2` | `608 × 352` | `704 × 288` |\n| `0.3` | `736 × 416` | `864 × 352` |\n| **`0.4`** *(draft default)* | `864 × 480` | **`992 × 416`** |\n| `0.5` | `960 × 544` | `1120 × 480` |\n| `0.6` | `1056 × 608` | `1216 × 512` |\n| `0.7` | `1152 × 640` | `1312 × 576` |\n| `0.8` | `1216 × 672` | `1408 × 608` |\n| `0.9` | `1280 × 736` | `1472 × 640` |\n| **`0.98`** *(official 768p)* | **`1344 × 768`** | **`1536 × 672`** |\n\n### Video Length (`17k + 5` grid @ 24 fps)\n\n`H3ExperimentsVideoLength` snaps cleanly to valid H3 frame counts (trained range `~124 – 362` frames):\n\n| Frames | Duration | Frames | Duration |\n| ---: | ---: | ---: | ---: |\n| `56` | `2.33s` | `192` | `8.00s` |\n| `90` | `3.75s` | `243` | `10.12s` |\n| `107` | `4.46s` | `294` | `12.25s` |\n| **`124`** *(default)* | **`5.17s`** | `345` | `14.38s` |\n| `175` | `7.29s` | `362` | `15.08s` |"
+      },
+      "color": "#222",
+      "bgcolor": "#000"
+    }
+  ],
+  "links": [
+    [
+      61,
+      4,
+      0,
+      23,
+      0,
+      "MODEL"
+    ],
+    [
+      96,
+      1,
+      0,
+      48,
+      0,
+      "MODEL"
+    ],
+    [
+      101,
+      3,
+      0,
+      4,
+      0,
+      "MODEL"
+    ],
+    [
+      30,
+      12,
+      0,
+      27,
+      4,
+      "INT"
+    ],
+    [
+      31,
+      12,
+      1,
+      27,
+      5,
+      "INT"
+    ],
+    [
+      32,
+      11,
+      0,
+      27,
+      6,
+      "INT"
+    ],
+    [
+      107,
+      42,
+      1,
+      4,
+      1,
+      "FLOAT"
+    ],
+    [
+      108,
+      42,
+      2,
+      4,
+      2,
+      "FLOAT"
+    ],
+    [
+      115,
+      48,
+      0,
+      3,
+      0,
+      "MODEL"
+    ],
+    [
+      117,
+      7,
+      0,
+      50,
+      0,
+      "NOISE"
+    ],
+    [
+      118,
+      42,
+      0,
+      50,
+      1,
+      "SIGMAS"
+    ],
+    [
+      119,
+      27,
+      1,
+      50,
+      2,
+      "LATENT"
+    ],
+    [
+      120,
+      23,
+      0,
+      50,
+      3,
+      "MODEL"
+    ],
+    [
+      121,
+      27,
+      0,
+      50,
+      4,
+      "CONDITIONING"
+    ],
+    [
+      122,
+      50,
+      0,
+      27,
+      0,
+      "CLIP"
+    ],
+    [
+      123,
+      50,
+      1,
+      23,
+      1,
+      "VAE"
+    ],
+    [
+      124,
+      50,
+      1,
+      27,
+      1,
+      "VAE"
+    ],
+    [
+      125,
+      50,
+      2,
+      20,
+      0,
+      "VIDEO"
+    ]
+  ],
+  "groups": [
+    {
+      "id": 2,
+      "title": "Optional Images",
+      "bounding": [
+        962.0687498383681,
+        -252.35943144095842,
+        240.13211429259582,
+        774.0085204339221
+      ],
+      "color": "#3f789e",
+      "flags": {}
+    },
+    {
+      "id": 3,
+      "title": "Video Params",
+      "bounding": [
+        576.4332025202121,
+        -254.2347467291885,
+        290,
+        713.7555800624896
+      ],
+      "color": "#3f789e",
+      "flags": {}
+    },
+    {
+      "id": 4,
+      "title": "Model Stack",
+      "bounding": [
+        575.8367995138336,
+        630.1981196527023,
+        519.6954015481865,
+        663.1652777777718
+      ],
+      "color": "#3f789e",
+      "flags": {}
+    }
+  ],
+  "definitions": {
+    "subgraphs": [
+      {
+        "id": "2656349f-94f6-41bb-878d-ffb959d4c671",
+        "version": 1,
+        "state": {
+          "lastGroupId": 4,
+          "lastNodeId": 50,
+          "lastLinkId": 128,
+          "lastRerouteId": 0
+        },
+        "revision": 0,
+        "config": {},
+        "name": "Sample & Decode (MiniMax H3)",
+        "inputNode": {
+          "id": -10,
+          "bounding": [
+            1654.4286834721463,
+            317.60317020835424,
+            128,
+            208
+          ]
+        },
+        "outputNode": {
+          "id": -20,
+          "bounding": [
+            3010.098345438523,
+            337.60317020835424,
+            128,
+            108
+          ]
+        },
+        "inputs": [
+          {
+            "id": "adea4787-62d9-40c4-abe1-86f82013b419",
+            "name": "noise",
+            "type": "NOISE",
+            "linkIds": [
+              11
+            ],
+            "localized_name": "noise",
+            "pos": [
+              1758.4286834721463,
+              341.60317020835424
+            ]
+          },
+          {
+            "id": "11fee474-92f5-4af1-8b10-b494e4270cc6",
+            "name": "sigmas",
+            "type": "SIGMAS",
+            "linkIds": [
+              106
+            ],
+            "localized_name": "sigmas",
+            "pos": [
+              1758.4286834721463,
+              361.60317020835424
+            ]
+          },
+          {
+            "id": "59af275a-1cd7-4e0a-a4f5-5dcff22beb65",
+            "name": "latent_image",
+            "type": "LATENT",
+            "linkIds": [
+              33
+            ],
+            "localized_name": "latent_image",
+            "pos": [
+              1758.4286834721463,
+              381.60317020835424
+            ]
+          },
+          {
+            "id": "1085db53-a736-419a-a43f-8e67257bd2aa",
+            "name": "model",
+            "type": "MODEL",
+            "linkIds": [
+              27
+            ],
+            "localized_name": "model",
+            "pos": [
+              1758.4286834721463,
+              401.60317020835424
+            ]
+          },
+          {
+            "id": "e2882165-90c4-490c-ba5f-34b3f4c53af4",
+            "name": "conditioning",
+            "type": "CONDITIONING",
+            "linkIds": [
+              116
+            ],
+            "localized_name": "conditioning",
+            "pos": [
+              1758.4286834721463,
+              421.60317020835424
+            ]
+          },
+          {
+            "id": "bab4e2f2-6995-4764-bdfb-0c7aca5e4074",
+            "name": "clip_name",
+            "type": "COMBO",
+            "linkIds": [
+              126
+            ],
+            "label": "clip_loader",
+            "pos": [
+              1758.4286834721463,
+              441.60317020835424
+            ]
+          },
+          {
+            "id": "da975607-f43e-45f7-bee8-fb268bb6f749",
+            "name": "vae_name",
+            "type": "COMBO",
+            "linkIds": [
+              127
+            ],
+            "label": "vae_H3",
+            "pos": [
+              1758.4286834721463,
+              461.60317020835424
+            ]
+          },
+          {
+            "id": "94244a2b-4b9b-4917-b2b4-92121214de27",
+            "name": "vae_name_1",
+            "type": "COMBO",
+            "linkIds": [
+              128
+            ],
+            "label": "audio_vae_H3",
+            "pos": [
+              1758.4286834721463,
+              481.60317020835424
+            ]
+          }
+        ],
+        "outputs": [
+          {
+            "id": "4d9bd6d6-5309-4bcc-b8d5-cdaff574c9b5",
+            "name": "CLIP",
+            "type": "CLIP",
+            "linkIds": [
+              35
+            ],
+            "localized_name": "CLIP",
+            "pos": [
+              3034.098345438523,
+              361.60317020835424
+            ]
+          },
+          {
+            "id": "af4a97ae-8d55-4eef-816e-4df13cbcd64a",
+            "name": "VAE",
+            "type": "VAE",
+            "linkIds": [
+              25
+            ],
+            "localized_name": "VAE",
+            "pos": [
+              3034.098345438523,
+              381.60317020835424
+            ]
+          },
+          {
+            "id": "64e0db41-11be-4ac9-bf28-5cf709738cb5",
+            "name": "VIDEO",
+            "type": "VIDEO",
+            "linkIds": [
+              22
+            ],
+            "localized_name": "VIDEO",
+            "pos": [
+              3034.098345438523,
+              401.60317020835424
+            ]
+          }
+        ],
+        "widgets": [],
+        "nodes": [
+          {
+            "id": 17,
+            "type": "VAEDecode",
+            "pos": [
+              2719.636659338423,
+              216.38765906867908
+            ],
+            "size": [
+              140,
+              46
+            ],
+            "flags": {},
+            "order": 6,
+            "mode": 0,
+            "inputs": [
+              {
+                "localized_name": "samples",
+                "name": "samples",
+                "type": "LATENT",
+                "link": 16
+              },
+              {
+                "localized_name": "vae",
+                "name": "vae",
+                "type": "VAE",
+                "link": 17
+              }
+            ],
+            "outputs": [
+              {
+                "localized_name": "IMAGE",
+                "name": "IMAGE",
+                "type": "IMAGE",
+                "links": [
+                  20
+                ]
+              }
+            ],
+            "title": "Decode Video",
+            "properties": {
+              "Node name for S&R": "VAEDecode",
+              "cnr_id": "comfy-core"
+            }
+          },
+          {
+            "id": 18,
+            "type": "VAEDecodeAudio",
+            "pos": [
+              2721.6945954385146,
+              322.53729771936116
+            ],
+            "size": [
+              140,
+              46
+            ],
+            "flags": {},
+            "order": 7,
+            "mode": 0,
+            "inputs": [
+              {
+                "localized_name": "samples",
+                "name": "samples",
+                "type": "LATENT",
+                "link": 18
+              },
+              {
+                "localized_name": "vae",
+                "name": "vae",
+                "type": "VAE",
+                "link": 19
+              }
+            ],
+            "outputs": [
+              {
+                "localized_name": "AUDIO",
+                "name": "AUDIO",
+                "type": "AUDIO",
+                "links": [
+                  21
+                ]
+              }
+            ],
+            "title": "Decode Audio",
+            "properties": {
+              "Node name for S&R": "VAEDecodeAudio",
+              "cnr_id": "comfy-core"
+            }
+          },
+          {
+            "id": 5,
+            "type": "CLIPLoader",
+            "pos": [
+              2044.4458888887445,
+              551.0518611110585
+            ],
+            "size": [
+              480,
+              135
+            ],
+            "flags": {},
+            "order": 0,
+            "mode": 0,
+            "inputs": [
+              {
+                "localized_name": "clip_name",
+                "name": "clip_name",
+                "type": "COMBO",
+                "widget": {
+                  "name": "clip_name"
+                },
+                "link": 126
+              }
+            ],
+            "outputs": [
+              {
+                "localized_name": "CLIP",
+                "name": "CLIP",
+                "type": "CLIP",
+                "links": [
+                  35
+                ]
+              }
+            ],
+            "title": "CLIPLoader",
+            "properties": {
+              "Node name for S&R": "CLIPLoader",
+              "cnr_id": "comfy-core",
+              "models": [
+                {
+                  "name": "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+                  "url": "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/text_encoders/qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+                  "directory": "text_encoders"
+                }
+              ]
+            },
+            "widgets_values": [
+              "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+              "minimax",
+              "default"
+            ],
+            "widgets_values_named": {
+              "clip_name": "qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors",
+              "type": "minimax",
+              "device": "default"
+            }
+          },
+          {
+            "id": 14,
+            "type": "SamplerCustomAdvanced",
+            "pos": [
+              2211.5139351204457,
+              -127.73615747358362
+            ],
+            "size": [
+              355,
+              463
+            ],
+            "flags": {
+              "collapsed": false
+            },
+            "order": 5,
+            "mode": 0,
+            "inputs": [
+              {
+                "localized_name": "noise",
+                "name": "noise",
+                "type": "NOISE",
+                "link": 11
+              },
+              {
+                "localized_name": "guider",
+                "name": "guider",
+                "type": "GUIDER",
+                "link": 12
+              },
+              {
+                "localized_name": "sampler",
+                "name": "sampler",
+                "type": "SAMPLER",
+                "link": 13
+              },
+              {
+                "localized_name": "sigmas",
+                "name": "sigmas",
+                "type": "SIGMAS",
+                "link": 106
+              },
+              {
+                "localized_name": "latent_image",
+                "name": "latent_image",
+                "type": "LATENT",
+                "link": 33
+              }
+            ],
+            "outputs": [
+              {
+                "localized_name": "output",
+                "name": "output",
+                "type": "LATENT",
+                "links": [
+                  16,
+                  18
+                ]
+              },
+              {
+                "localized_name": "denoised_output",
+                "name": "denoised_output",
+                "type": "LATENT",
+                "links": []
+              }
+            ],
+            "title": "Sample H3 Video and Audio",
+            "properties": {
+              "Node name for S&R": "SamplerCustomAdvanced",
+              "cnr_id": "comfy-core"
+            }
+          },
+          {
+            "id": 15,
+            "type": "VAELoader",
+            "pos": [
+              2052.9176805554107,
+              804.5039097222137
+            ],
+            "size": [
+              480,
+              82
+            ],
+            "flags": {},
+            "order": 1,
+            "mode": 0,
+            "inputs": [
+              {
+                "localized_name": "vae_name",
+                "name": "vae_name",
+                "type": "COMBO",
+                "widget": {
+                  "name": "vae_name"
+                },
+                "link": 127
+              }
+            ],
+            "outputs": [
+              {
+                "localized_name": "VAE",
+                "name": "VAE",
+                "type": "VAE",
+                "links": [
+                  17,
+                  25
+                ]
+              }
+            ],
+            "title": "VAELoader",
+            "properties": {
+              "Node name for S&R": "VAELoader",
+              "cnr_id": "comfy-core",
+              "models": [
+                {
+                  "name": "minimax_h3_video_vae_int8_convrot.safetensors",
+                  "url": "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/vae/minimax_h3_video_vae_int8_convrot.safetensors",
+                  "directory": "vae"
+                }
+              ]
+            },
+            "widgets_values": [
+              "minimax_h3_video_vae_int8_convrot.safetensors"
+            ],
+            "widgets_values_named": {
+              "vae_name": "minimax_h3_video_vae_int8_convrot.safetensors"
+            }
+          },
+          {
+            "id": 16,
+            "type": "VAELoader",
+            "pos": [
+              2052.9176805554107,
+              919.5039097222137
+            ],
+            "size": [
+              480,
+              82
+            ],
+            "flags": {},
+            "order": 2,
+            "mode": 0,
+            "inputs": [
+              {
+                "localized_name": "vae_name",
+                "name": "vae_name",
+                "type": "COMBO",
+                "widget": {
+                  "name": "vae_name"
+                },
+                "link": 128
+              }
+            ],
+            "outputs": [
+              {
+                "localized_name": "VAE",
+                "name": "VAE",
+                "type": "VAE",
+                "links": [
+                  19
+                ]
+              }
+            ],
+            "title": "Audio-VAELoader",
+            "properties": {
+              "Node name for S&R": "VAELoader",
+              "cnr_id": "comfy-core",
+              "models": [
+                {
+                  "name": "minimax_h3_audio_vae_fp32.safetensors",
+                  "url": "https://huggingface.co/Comfy-Org/MiniMax-H3/resolve/main/vae/minimax_h3_audio_vae_fp32.safetensors",
+                  "directory": "vae"
+                }
+              ]
+            },
+            "widgets_values": [
+              "minimax_h3_audio_vae_fp32.safetensors"
+            ],
+            "widgets_values_named": {
+              "vae_name": "minimax_h3_audio_vae_fp32.safetensors"
+            }
+          },
+          {
+            "id": 19,
+            "type": "CreateVideo",
+            "pos": [
+              2701.393484327402,
+              -99.7240633916998
+            ],
+            "size": [
+              248.70486111112132,
+              205
+            ],
+            "flags": {},
+            "order": 8,
+            "mode": 0,
+            "inputs": [
+              {
+                "localized_name": "images",
+                "name": "images",
+                "type": "IMAGE",
+                "link": 20
+              },
+              {
+                "localized_name": "audio",
+                "name": "audio",
+                "shape": 7,
+                "type": "AUDIO",
+                "link": 21
+              }
+            ],
+            "outputs": [
+              {
+                "localized_name": "VIDEO",
+                "name": "VIDEO",
+                "type": "VIDEO",
+                "links": [
+                  22
+                ]
+              }
+            ],
+            "title": "Assemble at 24 fps",
+            "properties": {
+              "Node name for S&R": "CreateVideo",
+              "cnr_id": "comfy-core"
+            },
+            "widgets_values": [
+              24,
+              "auto",
+              "sRGB",
+              "auto",
+              "none"
+            ],
+            "widgets_values_named": {
+              "fps": 24,
+              "bit_depth": "auto",
+              "color_space": "sRGB",
+              "chroma_subsampling": "auto",
+              "codec": "none"
+            }
+          },
+          {
+            "id": 8,
+            "type": "KSamplerSelect",
+            "pos": [
+              1842.4286834721463,
+              -56.53911340275897
+            ],
+            "size": [
+              300,
+              84
+            ],
+            "flags": {},
+            "order": 3,
+            "mode": 0,
+            "inputs": [],
+            "outputs": [
+              {
+                "localized_name": "SAMPLER",
+                "name": "SAMPLER",
+                "type": "SAMPLER",
+                "links": [
+                  13
+                ]
+              }
+            ],
+            "properties": {
+              "Node name for S&R": "KSamplerSelect",
+              "cnr_id": "comfy-core"
+            },
+            "widgets_values": [
+              "euler"
+            ],
+            "widgets_values_named": {
+              "sampler_name": "euler"
+            }
+          },
+          {
+            "id": 10,
+            "type": "BasicGuider",
+            "pos": [
+              1850.8926774304796,
+              -188.2975693055052
+            ],
+            "size": [
+              300,
+              82
+            ],
+            "flags": {},
+            "order": 4,
+            "mode": 0,
+            "inputs": [
+              {
+                "localized_name": "model",
+                "name": "model",
+                "type": "MODEL",
+                "link": 27
+              },
+              {
+                "localized_name": "conditioning",
+                "name": "conditioning",
+                "type": "CONDITIONING",
+                "link": 116
+              }
+            ],
+            "outputs": [
+              {
+                "localized_name": "GUIDER",
+                "name": "GUIDER",
+                "type": "GUIDER",
+                "links": [
+                  12
+                ]
+              }
+            ],
+            "properties": {
+              "Node name for S&R": "BasicGuider",
+              "cnr_id": "comfy-core",
+              "ver": "0.30.0"
+            }
+          }
+        ],
+        "groups": [],
+        "links": [
+          {
+            "id": 16,
+            "origin_id": 14,
+            "origin_slot": 0,
+            "target_id": 17,
+            "target_slot": 0,
+            "type": "LATENT"
+          },
+          {
+            "id": 17,
+            "origin_id": 15,
+            "origin_slot": 0,
+            "target_id": 17,
+            "target_slot": 1,
+            "type": "VAE"
+          },
+          {
+            "id": 18,
+            "origin_id": 14,
+            "origin_slot": 0,
+            "target_id": 18,
+            "target_slot": 0,
+            "type": "LATENT"
+          },
+          {
+            "id": 19,
+            "origin_id": 16,
+            "origin_slot": 0,
+            "target_id": 18,
+            "target_slot": 1,
+            "type": "VAE"
+          },
+          {
+            "id": 12,
+            "origin_id": 10,
+            "origin_slot": 0,
+            "target_id": 14,
+            "target_slot": 1,
+            "type": "GUIDER"
+          },
+          {
+            "id": 13,
+            "origin_id": 8,
+            "origin_slot": 0,
+            "target_id": 14,
+            "target_slot": 2,
+            "type": "SAMPLER"
+          },
+          {
+            "id": 20,
+            "origin_id": 17,
+            "origin_slot": 0,
+            "target_id": 19,
+            "target_slot": 0,
+            "type": "IMAGE"
+          },
+          {
+            "id": 21,
+            "origin_id": 18,
+            "origin_slot": 0,
+            "target_id": 19,
+            "target_slot": 1,
+            "type": "AUDIO"
+          },
+          {
+            "id": 11,
+            "origin_id": -10,
+            "origin_slot": 0,
+            "target_id": 14,
+            "target_slot": 0,
+            "type": "NOISE"
+          },
+          {
+            "id": 106,
+            "origin_id": -10,
+            "origin_slot": 1,
+            "target_id": 14,
+            "target_slot": 3,
+            "type": "SIGMAS"
+          },
+          {
+            "id": 33,
+            "origin_id": -10,
+            "origin_slot": 2,
+            "target_id": 14,
+            "target_slot": 4,
+            "type": "LATENT"
+          },
+          {
+            "id": 27,
+            "origin_id": -10,
+            "origin_slot": 3,
+            "target_id": 10,
+            "target_slot": 0,
+            "type": "MODEL"
+          },
+          {
+            "id": 116,
+            "origin_id": -10,
+            "origin_slot": 4,
+            "target_id": 10,
+            "target_slot": 1,
+            "type": "CONDITIONING"
+          },
+          {
+            "id": 35,
+            "origin_id": 5,
+            "origin_slot": 0,
+            "target_id": -20,
+            "target_slot": 0,
+            "type": "CLIP"
+          },
+          {
+            "id": 25,
+            "origin_id": 15,
+            "origin_slot": 0,
+            "target_id": -20,
+            "target_slot": 1,
+            "type": "VAE"
+          },
+          {
+            "id": 22,
+            "origin_id": 19,
+            "origin_slot": 0,
+            "target_id": -20,
+            "target_slot": 2,
+            "type": "VIDEO"
+          },
+          {
+            "id": 126,
+            "origin_id": -10,
+            "origin_slot": 5,
+            "target_id": 5,
+            "target_slot": 0,
+            "type": "COMBO"
+          },
+          {
+            "id": 127,
+            "origin_id": -10,
+            "origin_slot": 6,
+            "target_id": 15,
+            "target_slot": 0,
+            "type": "COMBO"
+          },
+          {
+            "id": 128,
+            "origin_id": -10,
+            "origin_slot": 7,
+            "target_id": 16,
+            "target_slot": 0,
+            "type": "COMBO"
+          }
+        ],
+        "extra": {}
+      }
+    ]
+  },
+  "config": {},
+  "extra": {
+    "ds": {
+      "scale": 0.4917696878628977,
+      "offset": [
+        610.0366319662133,
+        606.9019881807978
+      ]
+    },
+    "frontendVersion": "1.57.6"
+  },
+  "version": 0.4
+}
