@@ -390,7 +390,8 @@ class FlowContinuationTests(unittest.TestCase):
 
             def encode(self, wav_b_l_c):
                 t = wav_b_l_c.shape[1] // 800
-                return torch.full((1, 32, 2, t), 0.42)
+                frames = wav_b_l_c[:, :t * 800, :].reshape(1, t, 800, 2).mean(dim=2)
+                return frames.permute(0, 2, 1).unsqueeze(1).expand(1, 32, 2, t).clone()
 
         cond0_emb, cond0_meta = self.unmasked_cond(0)
         cond1_emb, cond1_meta = self.unmasked_cond(1)
@@ -409,44 +410,162 @@ class FlowContinuationTests(unittest.TestCase):
             "frame_chain": True, "reanchor_junction": False, "loop_all": True,
         }}]]
 
-        seen_audio_masks = []
+        def run_loop(song, *, song_denoise, bridge):
+            seen_masks = []
 
-        def observe_mask(executor, x, timestep, context, transformer_options, **kwargs):
+            def observe_mask(executor, x, timestep, context, transformer_options, **kwargs):
+                am = kwargs.get("audio_denoise_mask")
+                if am is not None:
+                    seen_masks.append(am[0, 0, 0].detach().cpu().clone())
+                return executor(x, timestep, context, transformer_options, **kwargs)
+
+            patcher = self.patcher.clone()
+            patcher.add_wrapper_with_key(WrappersMP.DIFFUSION_MODEL, "obs_am", observe_mask)
+            guider = Guider_Basic(patcher)
+            guider.set_conds(sched_cond)
+            out, state, report = self.node.sample(
+                self.noise, guider, self.sigmas, self.latent(56),
+                cycles=2, context_frames=22, locked_frames=5,
+                song_audio=song, audio_vae=FakeAudioVAE(),
+                song_audio_denoise=song_denoise, loop_audio_bridge=bridge,
+                save_checkpoints=False,
+            )
+            return out, state, report, seen_masks
+
+        # 10s stereo ramp track at 32 kHz (extends cleanly past closing cycle's mid_end for equal-power xfade)
+        full_wav = torch.linspace(0.2, 0.9, 32000 * 10).view(1, 1, -1).repeat(1, 2, 1)
+        song = {"waveform": full_wav, "sample_rate": 32000}
+
+        # 1. Monotonic song-seeded closing bridge across song_audio_denoise = 0.0 / 0.35 / 1.0
+        peaks = {}
+        for sd, expected_peak in ((0.0, 0.375), (0.35, 0.625), (1.0, 1.0)):
+            _, state, report, seen = run_loop(song, song_denoise=sd, bridge=True)
+            self.assertTrue(state["loop_closed"])
+            self.assertIn("loop_audio_bridge=on", report)
+            self.assertIn("locked-opening max error video=0, audio=0", report)
+            self.assertIn("audio-bridge song-seeded", report)
+            closing_am = seen[-1]
+            # Outer edges strictly locked
+            self.assertEqual(float(closing_am[0]), 0.0)
+            self.assertEqual(float(closing_am[-1]), 0.0)
+            # Peak sits at the mid_end seam (tick 84/85) and matches monotonic formula
+            peaks[sd] = float(closing_am.max())
+            self.assertAlmostEqual(peaks[sd], expected_peak, places=5)
+            # No hard 0.25 cliff on the opening exit ramp into locked outer edge
+            nz = closing_am[closing_am > 0.0]
+            self.assertLessEqual(float(nz[-1]), 0.0625 + 1e-6)
+            if sd == 0.0:
+                # Cycle 1 is locked 0.0; Cycle 2 carried prefix stays 0.0 (zero double-denoising!)
+                carried = c.audio_tick(56) - c.audio_tick(34)
+                self.assertTrue(torch.all(seen[0] == 0.0))
+                self.assertTrue(torch.all(closing_am[:carried] == 0.0))
+                self.assertLessEqual(float(nz[0]), 0.0625 + 1e-6)
+        self.assertLess(peaks[0.0], peaks[0.35])
+        self.assertLess(peaks[0.35], peaks[1.0])
+
+        # 2. loop_audio_bridge=False: song_audio_denoise=0.0 locks everything cleanly (NO 0.0 -> 0.90 cliff!)
+        _, state_off0, report_off0, seen_off0 = run_loop(song, song_denoise=0.0, bridge=False)
+        self.assertTrue(state_off0["loop_closed"])
+        self.assertIn("locked-opening max error video=0, audio=0", report_off0)
+        self.assertIn("audio-bridge song-direct", report_off0)
+        self.assertTrue(torch.all(seen_off0[-1] == 0.0))
+
+        # loop_audio_bridge=False with song_audio_denoise=0.35 smoothly ramps 0.35 -> 0.0 into opening (never 0.90!)
+        _, _, report_off35, seen_off35 = run_loop(song, song_denoise=0.35, bridge=False)
+        self.assertIn("locked-opening max error video=0, audio=0", report_off35)
+        self.assertLessEqual(float(seen_off35[-1].max()), 0.375 + 1e-6)
+        self.assertEqual(float(seen_off35[-1][-1]), 0.0)
+
+        # 3. Direct apply_song_audio_to_target unit checks:
+        #    - song-seeded middle is NOT zero-overwritten + equal-power xfade preserves variance
+        #    - 1-tick rounding guard interpolates cleanly without 0.0 / 1.0 spike
+        #    - true short-song fallback (>=2 uncovered ticks) falls back to 1.0 smoothly without 0.25 cliff
+        #    - normal cycle 2..N-1 correlated convex cosine lerp has zero +3 dB bump and smooth 0.0 -> song_m entry
+        prev_v = torch.zeros(1, 24, video_latent_t(56), 4, 6)
+        prev_a = torch.full((1, 32, 2, c.audio_tick(56)), 0.5)
+        history = {"samples": comfy.nested_tensor.NestedTensor((prev_v, prev_a))}
+        loop_tpl = {"samples": comfy.nested_tensor.NestedTensor((
+            torch.zeros(1, 24, video_latent_t(73), 4, 6),
+            torch.zeros(1, 32, 2, c.audio_tick(73)),
+        ))}
+        # start=34, cycle_window=73 -> a_start=57, a_end=178, a_win=121, carried_a=36, open_a=37, mid_end=84
+        # (a) Full song extending past mid_end -> seeded non-zero + equal-power xfade
+        tgt, plan = fc.build_flow_prefix_target(loop_tpl, history, 34, 73, 22, 5)
+        splan = fc.apply_flow_loop_suffix(tgt, history, 22, 5)
+        song_full = torch.full((1, 32, 2, 180), 0.8)
+        res_full = fc.apply_song_audio_to_target(
+            tgt, song_full, 0, 180, 34, 73,
+            has_history=True, closing=True, context=22, locked_frames=5,
+            ramp_curve="cosine", ramp_start_denoise=0.15, song_audio_denoise=0.0,
+            loop_audio_bridge=True, plan=plan, suffix_plan=splan,
+        )
+        _, res_a = res_full["samples"].unbind()
+        _, res_am = res_full["noise_mask"].unbind()
+        carried_a = plan["audio_steps"]
+        open_a = c.audio_tick(22)
+        mid_end = res_a.shape[-1] - open_a
+        torch.testing.assert_close(res_a[..., carried_a:mid_end], torch.full_like(res_a[..., carried_a:mid_end], 0.8))
+        # Equal-power xfade midpoint between 0.8 and 0.5: cos(pi/4)*0.8 + sin(pi/4)*0.5 ~ 0.919 > 0.5
+        self.assertGreater(plan["audio_bridge_info"]["xfade"], 0)
+        self.assertEqual(plan["audio_bridge_info"]["fallback"], 0)
+        # (b) 1-tick rounding residual (song stops at mid_end - 1) -> interpolated, ZERO fallback!
+        tgt_r, plan_r = fc.build_flow_prefix_target(loop_tpl, history, 34, 73, 22, 5)
+        splan_r = fc.apply_flow_loop_suffix(tgt_r, history, 22, 5)
+        short_by_1_end = c.audio_tick(34) + mid_end - 1
+        song_r1 = torch.full((1, 32, 2, short_by_1_end), 0.8)
+        res_r1 = fc.apply_song_audio_to_target(
+            tgt_r, song_r1, 0, short_by_1_end, 34, 73,
+            has_history=True, closing=True, context=22, locked_frames=5,
+            ramp_curve="cosine", ramp_start_denoise=0.15, song_audio_denoise=0.0,
+            loop_audio_bridge=True, plan=plan_r, suffix_plan=splan_r,
+        )
+        _, res_r1_a = res_r1["samples"].unbind()
+        _, res_r1_am = res_r1["noise_mask"].unbind()
+        self.assertEqual(plan_r["audio_bridge_info"]["fallback"], 0)
+        self.assertAlmostEqual(float(res_r1_a[0, 0, 0, mid_end - 1]), 0.65, places=5)
+        self.assertAlmostEqual(float(res_r1_am[0, 0, 0, mid_end - 1]), 0.375, places=5)
+        # (c) True short-song fallback (>=2 uncovered ticks) -> uncovered ticks drop to 0.0 / 1.0 cleanly
+        tgt_fb, plan_fb = fc.build_flow_prefix_target(loop_tpl, history, 34, 73, 22, 5)
+        splan_fb = fc.apply_flow_loop_suffix(tgt_fb, history, 22, 5)
+        short_end = c.audio_tick(34) + carried_a + 10
+        song_fb = torch.full((1, 32, 2, short_end), 0.8)
+        res_fb = fc.apply_song_audio_to_target(
+            tgt_fb, song_fb, 0, short_end, 34, 73,
+            has_history=True, closing=True, context=22, locked_frames=5,
+            ramp_curve="cosine", ramp_start_denoise=0.15, song_audio_denoise=0.0,
+            loop_audio_bridge=True, plan=plan_fb, suffix_plan=splan_fb,
+        )
+        _, res_fb_a = res_fb["samples"].unbind()
+        _, res_fb_am = res_fb["noise_mask"].unbind()
+        self.assertGreater(plan_fb["audio_bridge_info"]["fallback"], 10)
+        self.assertEqual(float(res_fb_a[0, 0, 0, mid_end - 1]), 0.0)
+        self.assertEqual(float(res_fb_am[0, 0, 0, mid_end - 1]), 1.0)
+        # (d) Normal cycle 2..N-1 correlated convex cosine lerp: exact identity when equal (no +3 dB boost!)
+        tgt_n, plan_n = fc.build_flow_prefix_target(self.latent(56), history, 34, 56, 22, 5)
+        song_same = torch.full((1, 32, 2, 200), 0.5)
+        res_n = fc.apply_song_audio_to_target(
+            tgt_n, song_same, 0, 200, 34, 56,
+            has_history=True, closing=False, context=22, locked_frames=5,
+            ramp_curve="cosine", ramp_start_denoise=0.15, song_audio_denoise=0.5,
+            loop_audio_bridge=True, plan=plan_n,
+        )
+        _, res_n_a = res_n["samples"].unbind()
+        _, res_n_am = res_n["noise_mask"].unbind()
+        torch.testing.assert_close(res_n_a, torch.full_like(res_n_a, 0.5), rtol=0, atol=1e-6)
+        nz_n = res_n_am[0, 0, 0][res_n_am[0, 0, 0] > 0.0]
+        self.assertLessEqual(float(nz_n[0]), 0.0625 + 1e-6)
+
+        # 4. Short song (1.0s < 2.33s cycle 1) gracefully leaves post-song ticks free (1.0)
+        short_song = {"waveform": torch.ones(1, 2, 32000) * 0.25, "sample_rate": 32000}
+        seen_short = []
+        def obs_short(executor, x, timestep, context, transformer_options, **kwargs):
             am = kwargs.get("audio_denoise_mask")
             if am is not None:
-                seen_audio_masks.append(am[0, 0, 0].detach().cpu().clone())
+                seen_short.append(am[0, 0, 0].detach().cpu().clone())
             return executor(x, timestep, context, transformer_options, **kwargs)
-
-        patcher = self.patcher.clone()
-        patcher.add_wrapper_with_key(WrappersMP.DIFFUSION_MODEL, "obs_am", observe_mask)
-        guider = Guider_Basic(patcher)
-        guider.set_conds(sched_cond)
-
-        # 10s stereo track at 32 kHz
-        song = {"waveform": torch.ones(1, 2, 32000 * 10) * 0.25, "sample_rate": 32000}
-        out, state, report = self.node.sample(
-            self.noise, guider, self.sigmas, self.latent(56),
-            cycles=2, context_frames=22, locked_frames=5,
-            song_audio=song, audio_vae=FakeAudioVAE(),
-            song_audio_denoise=0.0, loop_audio_bridge=True,
-            save_checkpoints=False,
-        )
-        self.assertTrue(state["loop_closed"])
-        self.assertIn("loop_audio_bridge=on", report)
-        self.assertIn("locked-opening max error video=0, audio=0", report)
-        # On cycle 1 (index 0): audio mask is all 0.0 (locked song)
-        self.assertTrue(torch.all(seen_audio_masks[0] == 0.0))
-        # On closing cycle (index 1, 73f = 122 ticks): outer edges locked (0.0), middle 100% free (1.0), ramped flanks!
-        closing_am = seen_audio_masks[-1]
-        self.assertEqual(float(closing_am[0]), 0.0)
-        self.assertEqual(float(closing_am[-1]), 0.0)
-        self.assertEqual(float(closing_am[len(closing_am) // 2]), 1.0)
-        self.assertGreater(int((closing_am > 0.0).sum()), 90)
-
-        # Short song (1.0s < 2.33s cycle 1) gracefully leaves post-song ticks free (1.0)
-        short_song = {"waveform": torch.ones(1, 2, 32000) * 0.25, "sample_rate": 32000}
-        seen_audio_masks.clear()
-        g_short = Guider_Basic(patcher)
+        p_short = self.patcher.clone()
+        p_short.add_wrapper_with_key(WrappersMP.DIFFUSION_MODEL, "obs_am", obs_short)
+        g_short = Guider_Basic(p_short)
         g_short.set_conds([self.unmasked_cond(0)])
         self.node.sample(
             self.noise, g_short, self.sigmas, self.latent(56),
@@ -454,10 +573,10 @@ class FlowContinuationTests(unittest.TestCase):
             song_audio=short_song, audio_vae=FakeAudioVAE(),
             song_audio_denoise=0.0, save_checkpoints=False,
         )
-        self.assertEqual(float(seen_audio_masks[0][0]), 0.0)
-        self.assertEqual(float(seen_audio_masks[0][39]), 0.0)
-        self.assertEqual(float(seen_audio_masks[0][40]), 1.0)
-        self.assertEqual(float(seen_audio_masks[0][-1]), 1.0)
+        self.assertEqual(float(seen_short[0][0]), 0.0)
+        self.assertEqual(float(seen_short[0][39]), 0.0)
+        self.assertEqual(float(seen_short[0][40]), 1.0)
+        self.assertEqual(float(seen_short[0][-1]), 1.0)
 
 
 if __name__ == "__main__":

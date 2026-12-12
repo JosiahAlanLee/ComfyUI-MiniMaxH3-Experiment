@@ -209,6 +209,24 @@ class FLFLoopTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "expects all"):
             H3LoopOutputTrim.execute(images[1:], state)
 
+    def test_output_trim_32khz_exact_40hz_phase_period(self):
+        # Verify exact 40 Hz tick alignment when kept_frames % 3 != 0 (no +/-267-sample duplication or overshoot)
+        for total_frames, trim_frames in ((192, 22), (158, 22)):
+            total_ticks = c.audio_tick(total_frames)
+            trim_ticks = c.audio_tick(trim_frames)
+            wav_len = total_ticks * 800
+            images = torch.zeros(total_frames, 2, 2, 3)
+            wav = torch.arange(wav_len, dtype=torch.float32).view(1, 1, -1).repeat(1, 2, 1)
+            audio = {"sample_rate": 32000, "waveform": wav}
+            state = {"loop_closed": True, "frames": total_frames, "loop_trim_frames": trim_frames}
+            video, sound, kept = H3LoopOutputTrim.execute(images, state, audio).result
+            self.assertEqual(kept, total_frames - trim_frames)
+            self.assertEqual(video.shape[0], total_frames - trim_frames)
+            expected_len = (total_ticks - trim_ticks) * 800
+            self.assertEqual(sound["waveform"].shape[-1], expected_len)
+            self.assertEqual(float(sound["waveform"][0, 0, 0]), float(trim_ticks * 800))
+            self.assertEqual(float(sound["waveform"][0, 0, -1]), float(wav_len - 1))
+
 
 if __name__ == "__main__":
     torch.set_num_threads(2)

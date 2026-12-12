@@ -44,8 +44,8 @@ from .regional_attention import H3RegionalGuider, join_conditioning
 VIDEO_MASK_QUANT = 64
 AUDIO_MASK_QUANT = 16
 SONG_CHUNK_TICKS = 320
-SONG_LEAD_TICKS = 40
-SONG_LOOKAHEAD_TICKS = 8
+SONG_LEAD_TICKS = 48
+SONG_LOOKAHEAD_TICKS = 16
 SONG_AUDIO_HOP = 800
 SONG_AUDIO_SR = 32000
 
@@ -156,6 +156,27 @@ def _trailing_zero_ticks(audio_mask, limit):
     return n
 
 
+def _blend_correlated_ramp(dst, fresh, start, end):
+    """Convex cosine-weight lerp for correlated same-timestamp latents (identity when equal)."""
+    n = end - start
+    if n <= 0:
+        return
+    u = (torch.arange(n, device=dst.device, dtype=torch.float32) + 0.5) / float(n)
+    w = (0.5 * (1.0 - torch.cos(math.pi * u))).to(dst.dtype)
+    dst[..., start:end] = dst[..., start:end] * (1.0 - w) + fresh * w
+
+
+def _crossfade_equal_power(dst, outgoing, start, end):
+    """Equal-power cosine/sine crossfade for uncorrelated outgoing->opening latents."""
+    n = end - start
+    if n <= 0:
+        return
+    u = (torch.arange(n, device=dst.device, dtype=torch.float32) + 0.5) / float(n)
+    c = torch.cos(0.5 * math.pi * u).to(dst.dtype)
+    s = torch.sin(0.5 * math.pi * u).to(dst.dtype)
+    dst[..., start:end] = outgoing * c + dst[..., start:end] * s
+
+
 def apply_song_audio_to_target(
     target,
     song_latent,
@@ -207,9 +228,10 @@ def apply_song_audio_to_target(
             audio[..., l0:l1] = song_slice
             audio_mask[..., l0:l1] = song_m
     elif closing and loop_audio_bridge:
-        # Wider free/ramped closing audio bridge so H3 can musically connect outgoing song tail to opening song.
+        # Song-seeded seam-centered closing audio bridge peaking at mid_end (song tail -> opening seam).
         carried_a = plan["audio_steps"]
         open_a = audio_tick(context)
+        mid_end = a_win - open_a
         lock_frames, _ = fit_locked_prefix(locked_frames, context)
         lock_a = audio_tick(start_frame + lock_frames) - a_start if lock_frames > 0 else 0
         lock_a = max(0, min(lock_a, carried_a))
@@ -218,32 +240,91 @@ def apply_song_audio_to_target(
         open_lock_a = audio_tick(context) - audio_tick(context - open_lock_frames) if open_lock_frames > 0 else 0
         open_lock_a = max(0, min(open_lock_a, open_a))
 
-        bridge_start_m = max(float(ramp_start_denoise), 0.25)
-        # Left outgoing tail: lock outer edge, ramp up smoothly to 1.0
+        bridge_peak = _quantize_mask_value(0.375 + 0.625 * song_m, AUDIO_MASK_QUANT)
+
+        # 1. Middle bridge [carried_a : mid_end): seed from continuing song wherever available.
+        song_mid_start = max(carried_a, l0) if song_slice is not None else mid_end
+        song_mid_end = min(mid_end, l1) if song_slice is not None else carried_a
+        seeded_ticks = max(0, song_mid_end - song_mid_start)
+        if seeded_ticks > 0:
+            audio[..., song_mid_start:song_mid_end] = song_slice[..., song_mid_start - l0:song_mid_end - l0]
+        effective_mid_end = song_mid_end if seeded_ticks > 0 else carried_a
+        # Guard 1-tick 40 Hz rounding residual at end of song span so a single tick never drops to 0.0 / 1.0.
+        if seeded_ticks > 0 and (mid_end - song_mid_end) == 1 and open_a > 0:
+            audio[..., song_mid_end] = 0.5 * (audio[..., song_mid_end - 1] + audio[..., mid_end])
+            effective_mid_end = mid_end
+            seeded_ticks += 1
+
+        leading_gap = max(0, min(mid_end, song_mid_start) - carried_a) if seeded_ticks > 0 else 0
+        trailing_fallback = max(0, mid_end - effective_mid_end)
+        fallback_ticks = leading_gap + trailing_fallback
+        right_peak = 1.0 if trailing_fallback > 0 else bridge_peak
+
+        # 2. Left carried tail [0 : carried_a): lock [0 : lock_a); avoid double-denoising at song_m == 0.
         audio_mask[..., :carried_a] = 0.0
-        left_ramp = carried_a - lock_a
-        if left_ramp > 0:
-            weights = _ramp_weights([1] * left_ramp, bridge_start_m, 1.0, ramp_curve, AUDIO_MASK_QUANT)
-            for off, w in enumerate(weights):
-                audio_mask[..., lock_a + off] = w
+        cov_c0 = max(0, l0) if song_slice is not None else carried_a
+        cov_c1 = min(carried_a, l1) if song_slice is not None else 0
+        if seeded_ticks == 0:
+            left_ramp = carried_a - lock_a
+            if left_ramp > 0:
+                weights = _ramp_weights([1] * left_ramp, 0.0, 1.0, ramp_curve, AUDIO_MASK_QUANT)
+                for off, w in enumerate(weights):
+                    audio_mask[..., lock_a + off] = w
+        elif song_m > 0.0 and cov_c1 > cov_c0:
+            ramp_lo = max(lock_a, cov_c0)
+            ramp_len = cov_c1 - ramp_lo
+            if ramp_len > 0:
+                weights = _ramp_weights([1] * ramp_len, 0.0, song_m, ramp_curve, AUDIO_MASK_QUANT)
+                for off, w in enumerate(weights):
+                    audio_mask[..., ramp_lo + off] = w
+                _blend_correlated_ramp(audio, song_slice[..., ramp_lo - l0:cov_c1 - l0], ramp_lo, cov_c1)
 
-        # Middle bridge: 100% free (zero latent, mask 1.0)
-        mid_end = a_win - open_a
+        # 3. Middle bridge mask [carried_a : mid_end): ramp song_m -> peak into mid_end; fallback only where uncovered.
         if mid_end > carried_a:
-            audio[..., carried_a:mid_end] = 0.0
-            audio_mask[..., carried_a:mid_end] = 1.0
+            if trailing_fallback == 0 and leading_gap == 0:
+                mid_len = mid_end - carried_a
+                weights = _ramp_weights([1] * mid_len, song_m, bridge_peak, ramp_curve, AUDIO_MASK_QUANT)
+                for off, w in enumerate(weights):
+                    audio_mask[..., carried_a + off] = w
+            else:
+                if leading_gap > 0:
+                    audio[..., carried_a:carried_a + leading_gap] = 0.0
+                    audio_mask[..., carried_a:carried_a + leading_gap] = 1.0
+                if seeded_ticks > 0:
+                    seeded_start = carried_a + leading_gap
+                    seeded_len = effective_mid_end - seeded_start
+                    mid_target = 1.0 if trailing_fallback > 0 else bridge_peak
+                    weights = _ramp_weights([1] * seeded_len, song_m, mid_target, ramp_curve, AUDIO_MASK_QUANT)
+                    for off, w in enumerate(weights):
+                        audio_mask[..., seeded_start + off] = w
+                if trailing_fallback > 0:
+                    audio[..., effective_mid_end:mid_end] = 0.0
+                    audio_mask[..., effective_mid_end:mid_end] = 1.0
 
-        # Right incoming opening copy: ramp down 1.0 -> bridge_start_m into locked outer edge
+        # 4. Right incoming opening copy [mid_end : a_win): equal-power crossfade if song continues past mid_end.
         open_am = audio_mask[..., -open_a:]
         open_am.zero_()
         right_ramp = open_a - open_lock_a
+        xfade_ticks = 0
+        if song_slice is not None and trailing_fallback == 0 and right_ramp > 0:
+            xfade_end = min(l1, a_win - open_lock_a)
+            if xfade_end > mid_end:
+                xfade_ticks = xfade_end - mid_end
+                _crossfade_equal_power(audio, song_slice[..., mid_end - l0:xfade_end - l0], mid_end, xfade_end)
         if right_ramp > 0:
-            weights = _ramp_weights([1] * right_ramp, bridge_start_m, 1.0, ramp_curve, AUDIO_MASK_QUANT, reverse=True)
+            weights = _ramp_weights([1] * right_ramp, 0.0, right_peak, ramp_curve, AUDIO_MASK_QUANT, reverse=True)
             for off, w in enumerate(weights):
                 open_am[..., off] = w
 
         plan["locked_a"] = _leading_zero_ticks(audio_mask, carried_a)
         plan["editable_a"] = carried_a - plan["locked_a"]
+        plan["audio_bridge_info"] = {
+            "mode": "song-seeded" if fallback_ticks == 0 else ("partial-fallback" if seeded_ticks > 0 else "fallback"),
+            "seeded": seeded_ticks,
+            "xfade": xfade_ticks,
+            "fallback": fallback_ticks,
+            "peak": right_peak,
+        }
         if suffix_plan is not None:
             open_locked = _trailing_zero_ticks(audio_mask, open_a)
             suffix_plan["opening_locked_a"] = open_locked
@@ -253,7 +334,7 @@ def apply_song_audio_to_target(
         open_a = audio_tick(context) if closing else 0
         fill_limit = (a_win - open_a) if closing else a_win
         if song_slice is not None:
-            # Keep carried overlap from prev_audio so stitching stays exact; apply song mask on covered carried ticks.
+            # Keep locked carried prefix from prev_audio; smoothly blend unlocked ramp toward fresh song_slice.
             cov_carried_start = max(0, l0)
             cov_carried_end = min(carried_a, l1)
             if cov_carried_end > cov_carried_start:
@@ -268,16 +349,43 @@ def apply_song_audio_to_target(
                     ramp_lo = max(lock_a, cov_carried_start)
                     ramp_len = cov_carried_end - ramp_lo
                     if ramp_len > 0:
-                        r_start = min(float(ramp_start_denoise), song_m)
-                        weights = _ramp_weights([1] * ramp_len, r_start, song_m, ramp_curve, AUDIO_MASK_QUANT)
+                        weights = _ramp_weights([1] * ramp_len, 0.0, song_m, ramp_curve, AUDIO_MASK_QUANT)
                         for off, w in enumerate(weights):
                             audio_mask[..., ramp_lo + off] = w
+                        _blend_correlated_ramp(audio, song_slice[..., ramp_lo - l0:cov_carried_end - l0], ramp_lo, cov_carried_end)
             # Fill brand-new suffix ticks with the freshly encoded song chunk.
             new_start = max(carried_a, l0)
             new_end = min(fill_limit, l1)
             if new_end > new_start:
                 audio[..., new_start:new_end] = song_slice[..., new_start - l0:new_end - l0]
                 audio_mask[..., new_start:new_end] = song_m
+                if closing and (fill_limit - new_end) == 1 and open_a > 0:
+                    audio[..., new_end] = 0.5 * (audio[..., new_end - 1] + audio[..., fill_limit])
+                    audio_mask[..., new_end] = song_m
+                    new_end = fill_limit
+            # Closing without loop_audio_bridge: align opening mask to song_m -> 0.0 instead of video's 0.90 ramp cliff.
+            if closing and open_a > 0 and new_end == fill_limit:
+                open_lock_frames, _ = fit_locked_suffix(locked_frames, context)
+                open_lock_a = audio_tick(context) - audio_tick(context - open_lock_frames) if open_lock_frames > 0 else 0
+                open_lock_a = max(0, min(open_lock_a, open_a))
+                open_am = audio_mask[..., -open_a:]
+                open_am.zero_()
+                open_ramp = open_a - open_lock_a
+                if song_m > 0.0 and open_ramp > 0:
+                    weights = _ramp_weights([1] * open_ramp, 0.0, song_m, ramp_curve, AUDIO_MASK_QUANT, reverse=True)
+                    for off, w in enumerate(weights):
+                        open_am[..., off] = w
+                if suffix_plan is not None:
+                    open_locked = _trailing_zero_ticks(audio_mask, open_a)
+                    suffix_plan["opening_locked_a"] = open_locked
+                    suffix_plan["opening_editable_a"] = open_a - open_locked
+                plan["audio_bridge_info"] = {
+                    "mode": "song-direct",
+                    "seeded": max(0, new_end - carried_a),
+                    "xfade": 0,
+                    "fallback": 0,
+                    "peak": song_m,
+                }
 
         plan["locked_a"] = _leading_zero_ticks(audio_mask, carried_a)
         plan["editable_a"] = carried_a - plan["locked_a"]
@@ -956,9 +1064,9 @@ class H3FlowContinuationSampler:
             if external_seed_history:
                 total_end_frame = state["frames"] + cycles * (window - context)
             elif loop_all and cycles > 1:
-                # On the closing cycle with loop_audio_bridge=True, the middle gap is free (no song needed past last_start + context).
+                # Encode through the full closing window (clamped to track length) so song audio can seed and crossfade the closing bridge.
                 last_start_frame = window + (cycles - 2) * (window - context) - context
-                total_end_frame = (last_start_frame + context) if loop_audio_bridge else (last_start_frame + closing_window)
+                total_end_frame = last_start_frame + closing_window
             else:
                 total_end_frame = window + (cycles - 1) * (window - context)
             first_tick = audio_tick(first_start_frame)
@@ -1138,6 +1246,15 @@ class H3FlowContinuationSampler:
                         f"; carry v={plan['locked_v']}lock+{plan['editable_v']}ramp [{ramp_str}], "
                         f"a={plan['locked_a']}lock+{plan['editable_a']}ramp"
                     )
+                    bridge_info = plan.get("audio_bridge_info")
+                    if bridge_info is not None:
+                        errors += (
+                            f"; audio-bridge {bridge_info['mode']} seeded={bridge_info['seeded']}t"
+                            f" xfade={bridge_info['xfade']}t fallback={bridge_info['fallback']}t"
+                            f" peak={bridge_info['peak']:.3g}"
+                        )
+                        if suffix_plan is not None:
+                            errors += f" open={suffix_plan['opening_editable_a']}ramp+{suffix_plan['opening_locked_a']}lock"
 
                 new_state = {
                     "latent": result,

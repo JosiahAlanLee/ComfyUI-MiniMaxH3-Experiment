@@ -1,5 +1,5 @@
 from comfy_api.latest import io
-from comfy_extras.nodes_minimax_h3 import FPS
+from ..sampling.continuation import audio_tick
 
 
 class H3LoopOutputTrim(io.ComfyNode):
@@ -26,9 +26,10 @@ class H3LoopOutputTrim(io.ComfyNode):
             raise ValueError(f"Loop trim expects all {frames} decoded frames from the connected continuation state; received {images.shape[0]}.")
         images = images[trim:].clone()
         if audio is not None:
-            start = round(trim * audio["sample_rate"] / FPS)
-            stop = round(frames * audio["sample_rate"] / FPS)
-            if audio["waveform"].shape[-1] <= start:
+            wav_len = audio["waveform"].shape[-1]
+            start = round(audio_tick(trim) * audio["sample_rate"] / 40)
+            stop = min(wav_len, round(audio_tick(frames) * audio["sample_rate"] / 40))
+            if wav_len <= start:
                 raise ValueError("Connect the full decoded audio from this continuation sampler before loop trimming.")
             audio = {**audio, "waveform": audio["waveform"][..., start:stop].clone()}
         return io.NodeOutput(images, audio, frames - trim)
