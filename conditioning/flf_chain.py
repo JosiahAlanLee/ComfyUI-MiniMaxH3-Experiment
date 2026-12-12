@@ -4,14 +4,18 @@ from comfy_extras.nodes_minimax_h3 import _empty_av_latent, _resize
 from .prompt_schedule import SCHEDULE_KEY
 
 
+def flf_image_inputs(count):
+    return io.Autogrow.Input("images", template=io.Autogrow.TemplateNames(
+        io.Image.Input("image"), names=[f"image_{i}" for i in range(1, count + 1)], min=count))
+
+
 class H3FLFContinuationSchedule(io.ComfyNode):
     @classmethod
     def define_schema(cls):
         options = []
         # Autogrow supports at most 100 named inputs.
         for count in range(2, 101):
-            fields = [io.Autogrow.Input("images", template=io.Autogrow.TemplateNames(
-                io.Image.Input("image"), names=[f"image_{i}" for i in range(1, count + 1)], min=count))]
+            fields = [flf_image_inputs(count)]
             fields.extend(io.String.Input(f"prompt_{i}", display_name=f"Image {i} to {i + 1}",
                 default="", multiline=True, dynamic_prompts=True,
                 tooltip=f"Motion from image {i} to image {i + 1}. Empty means an empty prompt.")
@@ -46,6 +50,9 @@ class H3FLFContinuationSchedule(io.ComfyNode):
                 io.String.Input("shared_audio_prompt", default="", optional=True, multiline=True,
                     dynamic_prompts=True, display_name="Shared audio / music prompt",
                     tooltip="Optional music or audio description appended to every transition prompt (including loop prompt) before Qwen encoding. Leave blank for no change."),
+                io.String.Input("trigger_word", default="", optional=True, multiline=False,
+                    dynamic_prompts=True, display_name="Trigger word",
+                    tooltip="Optional LoRA trigger prefix prepended to every transition prompt (including shared and loop prompts), e.g. 'AnimateDiff, '. Leave blank for no change."),
             ],
             outputs=[io.Conditioning.Output(display_name="positive"), io.Latent.Output(),
                      io.Int.Output(display_name="cycles", tooltip="Image count minus one, or image count with loop all. Connect to the continuation sampler.")],
@@ -53,7 +60,7 @@ class H3FLFContinuationSchedule(io.ComfyNode):
 
     @classmethod
     def execute(cls, clip, vae, width, height, length, image_count, shared_prompt=False, shared_prompt_text="",
-                loop_all=False, loop_prompt="", shared_audio_prompt=""):
+                loop_all=False, loop_prompt="", shared_audio_prompt="", trigger_word=""):
         count = int(image_count["image_count"])
         latent, frames = _empty_av_latent(width, height, length)
         images, anchors = [], []
@@ -63,14 +70,22 @@ class H3FLFContinuationSchedule(io.ComfyNode):
                             "disabled" if index == 1 else "center")
             images.append(image)
             anchors.append(vae.encode(image))
+        trigger_prefix = trigger_word.lstrip() if (trigger_word and trigger_word.strip()) else ""
         audio_suffix = shared_audio_prompt.strip() if shared_audio_prompt else ""
         entries = []
         for index in range(count if loop_all else count - 1):
             following = (index + 1) % count
             prompt = shared_prompt_text if shared_prompt else (loop_prompt if following == 0 else image_count.get(f"prompt_{index + 1}", ""))
-            if audio_suffix:
+            if trigger_prefix:
                 base = prompt.strip() if prompt else ""
-                prompt = f"{base}\n\n{audio_suffix}" if base else audio_suffix
+                if base:
+                    sep = "" if trigger_prefix[-1].isspace() else " "
+                    prompt = f"{trigger_prefix}{sep}{base}"
+                else:
+                    prompt = trigger_prefix
+            if audio_suffix:
+                head = prompt.strip() if prompt else ""
+                prompt = f"{head}\n\n{audio_suffix}" if head else audio_suffix
             result = clip.encode_from_tokens_scheduled(clip.tokenize(prompt, images=[images[index], images[following]]))
             if len(result) != 1:
                 raise ValueError("H3 FLF continuation needs one encoding per transition, without CLIP timestep hooks.")

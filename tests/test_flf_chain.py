@@ -70,6 +70,47 @@ class FLFChainTests(unittest.TestCase):
             ],
         )
 
+    def test_trigger_word_prepends_cleanly_to_individual_shared_and_loop_prompts(self):
+        fields = {
+            "image_count": "3",
+            "images": {f"image_{i + 1}": img for i, img in enumerate(self.images)},
+            "prompt_1": "morph A to B",
+            "prompt_2": "",
+        }
+        # Trailing comma + space preserved cleanly without double space
+        H3FLFContinuationSchedule.execute(
+            self.clip, self.vae, 96, 64, 56, fields,
+            shared_prompt=False, loop_all=True, loop_prompt="return C to A",
+            trigger_word="AnimateDiff, ", shared_audio_prompt="driving synth",
+        )
+        self.assertEqual(
+            [text for text, _ in self.clip.calls],
+            [
+                "AnimateDiff, morph A to B\n\ndriving synth",
+                "AnimateDiff,\n\ndriving synth",
+                "AnimateDiff, return C to A\n\ndriving synth",
+            ],
+        )
+
+        # Without trailing space (e.g. "AnimateDiff,") inserts a single space; works with shared_prompt=True
+        self.clip.calls.clear()
+        H3FLFContinuationSchedule.execute(
+            self.clip, self.vae, 96, 64, 56, fields,
+            shared_prompt=True, shared_prompt_text="continuous zoom",
+            loop_all=True, trigger_word="AnimateDiff,",
+        )
+        self.assertEqual([text for text, _ in self.clip.calls], ["AnimateDiff, continuous zoom"] * 3)
+
+        # Empty/whitespace-only trigger is a no-op; schema appends trigger_word after shared_audio_prompt for backwards compatibility
+        self.clip.calls.clear()
+        H3FLFContinuationSchedule.execute(
+            self.clip, self.vae, 96, 64, 56, fields,
+            shared_prompt=False, loop_all=False, trigger_word="   ",
+        )
+        self.assertEqual([text for text, _ in self.clip.calls], ["morph A to B", ""])
+        optional_keys = list(H3FLFContinuationSchedule.GET_NODE_INFO_V1()["input"]["optional"].keys())
+        self.assertEqual(optional_keys[-2:], ["shared_audio_prompt", "trigger_word"])
+
     def test_shared_prompt_normalized_dispatch(self):
         cls = H3FLFContinuationSchedule
         inputs = {"clip": self.clip, "vae": self.vae, "width": 96, "height": 64,

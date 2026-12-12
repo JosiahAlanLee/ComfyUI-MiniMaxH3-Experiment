@@ -11,7 +11,7 @@ await import(`data:text/javascript;base64,${Buffer.from(source).toString("base64
 const names = count => ["width", "height", "length", "image_count",
     ...Array.from({length: count - 1}, (_, i) => `image_count.prompt_${i + 1}`),
     "image_count.reanchor_junction", "shared_prompt", "shared_prompt_text", "loop_all", "loop_prompt",
-    "shared_audio_prompt"];
+    "shared_audio_prompt", "trigger_word"];
 const widget = (name, value) => ({name, value, callback() {}, setValue(value) {this.value = value; this.callback(value);}});
 
 class Chain {
@@ -65,14 +65,20 @@ test("loop controls and closing prompt follow toggle/shared state without losing
 
 test("new and legacy workflows restore using schema order", async () => {
     const node = new Chain();
+    assert.equal(
+        node.widgets.indexOf(field(node, "trigger_word")) + 1,
+        node.widgets.indexOf(field(node, "shared_audio_prompt")),
+    );
     field(node, "loop_all").setValue(true);
     field(node, "loop_prompt").setValue("closing draft");
     field(node, "shared_audio_prompt").setValue("driving retro synth groove");
+    field(node, "trigger_word").setValue("AnimateDiff, ");
     const info = {};
     node.onSerialize(info);
-    assert.equal(info.widgets_values.at(-3), true);
-    assert.equal(info.widgets_values.at(-2), "closing draft");
-    assert.equal(info.widgets_values.at(-1), "driving retro synth groove");
+    assert.equal(info.widgets_values.at(-4), true);
+    assert.equal(info.widgets_values.at(-3), "closing draft");
+    assert.equal(info.widgets_values.at(-2), "driving retro synth groove");
+    assert.equal(info.widgets_values.at(-1), "AnimateDiff, ");
     const restored = new Chain();
     restored.configure(info);
     await new Promise(resolve => queueMicrotask(resolve));
@@ -80,10 +86,19 @@ test("new and legacy workflows restore using schema order", async () => {
     assert.equal(field(restored, "loop_prompt").hidden, false);
     assert.equal(field(restored, "loop_prompt").value, "closing draft");
     assert.equal(field(restored, "shared_audio_prompt").value, "driving retro synth groove");
+    assert.equal(field(restored, "trigger_word").value, "AnimateDiff, ");
+    // Pre-trigger_word audio workflow preserves shared_audio_prompt untouched
+    const preTrigger = new Chain();
+    preTrigger.configure({widgets_values: info.widgets_values.slice(0, -1)});
+    await new Promise(resolve => queueMicrotask(resolve));
+    assert.equal(field(preTrigger, "shared_audio_prompt").value, "driving retro synth groove");
+    assert.equal(field(preTrigger, "trigger_word").value, "");
+    // Older pre-loop workflow restores defaults cleanly
     const legacy = new Chain();
-    legacy.configure({widgets_values: info.widgets_values.slice(0, -3)});
+    legacy.configure({widgets_values: info.widgets_values.slice(0, -4)});
     await new Promise(resolve => queueMicrotask(resolve));
     assert.equal(field(legacy, "loop_all").value, false);
     assert.equal(field(legacy, "loop_prompt").hidden, true);
     assert.equal(field(legacy, "shared_audio_prompt").value, "");
+    assert.equal(field(legacy, "trigger_word").value, "");
 });
