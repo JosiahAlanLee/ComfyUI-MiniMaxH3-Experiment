@@ -444,6 +444,23 @@ alignment. Full-model motion/audio seam quality needs a render test; decoding
 the combined sequence may also change pixels near joins despite unchanged latents.
 Restart after active jobs finish to load these separate beta nodes.
 
+## H3 Google Gemini FLF Batch
+
+Find it under **MiniMax H3 Experiments / continuation**. Connect PromptHelper
+to **Shared prompt** or type one instruction for all transitions. Drag the
+**cycles** output of **H3 FLF Continuation Schedule** to **Drop FLF cycles here**.
+This copies the image connections, switches off the schedule's shared motion
+prompt and wires the individual text outputs into the schedule. The header
+shows the linked schedule and request count. Keep **cycles** connected to the
+sampler as usual. There is no reverse wire to create a dependency cycle.
+
+Adjust the image count and **loop all** on the schedule. Eight images use seven
+Gemini requests, or eight with the closing 8 to 1 transition. Each request
+uses Comfy credits and the same model, thinking level, token limit and seed.
+A change that reruns the batch can bill every pair again. Standalone use has
+manual image count and loop controls. The default is Gemini 3.8 Flash, LOW,
+32,768 tokens per request and fixed seed 1255905778.
+
 ## H3 FLF Continuation Schedule (Beta)
 
 Choose **number of images**: N image inputs produce N-1 motion prompt boxes

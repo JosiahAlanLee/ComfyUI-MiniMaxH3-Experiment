@@ -1,0 +1,232 @@
+import { app } from "../../scripts/app.js";
+
+const BATCH = "H3ExperimentsGeminiFLFBatch";
+const FLF = "H3ExperimentsFLFContinuationSchedule";
+const imageName = i => `image_count.images.image_${i}`;
+const promptName = i => `image_count.prompt_${i}`;
+const widget = (node, name) => node.widgets.find(w => w.name === name);
+
+function source(node, name) {
+    const slot = node.findInputSlot(name);
+    return slot < 0 ? null : node.getInputLink(slot);
+}
+
+function wire(from, output, to, name) {
+    const slot = to.findInputSlot(name);
+    if (slot < 0) return;
+    const old = to.getInputLink(slot);
+    if (old?.origin_id === from.id && old.origin_slot === output) return;
+    from.connect(output, to, slot);
+}
+
+function mirror(schedule, name, batch, target = name) {
+    const link = source(schedule, name);
+    const upstream = link && schedule.graph.getNodeById(link.origin_id);
+    if (upstream) wire(upstream, link.origin_slot, batch, target);
+    else if (source(batch, target)) batch.disconnectInput(batch.findInputSlot(target));
+}
+
+// Keep the controls and the single prompt above the paired sockets, like FLF.
+function layoutPairs(batch) {
+    batch.widgets_start_y = 28;
+    const prompt = widget(batch, "shared_prompt");
+    prompt.computeLayoutSize = () => source(batch, "shared_prompt")
+        ? { minHeight: 26, maxHeight: 26 } : { minHeight: 100, maxHeight: 180 };
+    const rowHeight = 24;
+    const count = () => Number(widget(batch, "image_count").value);
+    const rows = {
+        type: "h3_gemini_pairs", name: "h3_gemini_pairs",
+        serialize: false, options: { serialize: false },
+        computeSize: () => [0, rowHeight * count() + 12],
+        draw(ctx, node, width, y) {
+            ctx.save();
+            if (source(node, "shared_prompt")) {
+                ctx.fillStyle = "#f1e7d4";
+                ctx.font = "13px sans-serif";
+                ctx.fillText("Shared prompt", 22, prompt.y + 15);
+            }
+            ctx.strokeStyle = "#ffffff26";
+            for (let i = 0; i < count(); i++) {
+                const top = y + 6 + i * rowHeight;
+                ctx.beginPath();
+                ctx.moveTo(12, top);
+                ctx.lineTo(width - 12, top);
+                ctx.stroke();
+            }
+            ctx.restore();
+        },
+    };
+    batch.widgets.push(rows);
+    const arrange = batch.arrange;
+    batch.arrange = function () {
+        arrange.call(this);
+        let changed = false;
+        function position(slot, x, y) {
+            if (!slot || (slot.pos?.[0] === x && slot.pos?.[1] === y)) return;
+            slot.pos = [x, y];
+            changed = true;
+        }
+        position(this.inputs.find(i => i.name === "cycles"), 10, 14);
+        for (let i = 0; i < count(); i++) {
+            const y = rows.y + 6 + (i + 0.5) * rowHeight;
+            position(this.inputs.find(slot => slot.name === imageName(i + 1)), 10, y);
+            position(this.outputs[i], this.size[0] - 10, y);
+        }
+        if (changed) arrange.call(this);
+    };
+}
+
+function resize(batch, count, loop) {
+    const cycles = count - 1 + Number(loop);
+    while (batch.outputs.length > cycles) batch.removeOutput(batch.outputs.length - 1);
+    while (batch.outputs.length < cycles) batch.addOutput(`prompt_${batch.outputs.length + 1}`, "STRING");
+    for (let i = 1; i <= count; i++) {
+        const input = batch.inputs.find(slot => slot.name === imageName(i));
+        if (input) input.label = `Image ${i}`;
+        if (i <= cycles) batch.outputs[i - 1].label = `${i} → ${i === count ? 1 : i + 1}`;
+    }
+    batch.setSize([Math.max(400, batch.size[0]), batch.computeSize()[1]]);
+    batch.setDirtyCanvas(true, true);
+}
+
+function linkedSchedule(batch) {
+    if (!batch.properties.h3_flf_sync || !batch.graph) return;
+    return batch.getOutputNodes(0)?.find(node => node.type === FLF &&
+        source(node, promptName(1))?.origin_id === batch.id);
+}
+
+function refresh(batch, schedule = linkedSchedule(batch)) {
+    const countWidget = widget(batch, "image_count");
+    const count = Number(schedule ? widget(schedule, "image_count").value : countWidget.value);
+    if (Number(countWidget.value) !== count) countWidget.value = String(count);
+    const loopWidget = widget(batch, "image_count.loop_all");
+    if (schedule) loopWidget.value = widget(schedule, "loop_all").value;
+    const loop = loopWidget.value === true;
+    batch.h3Loop = loop;
+    countWidget.hidden = loopWidget.hidden = Boolean(schedule);
+    loopWidget.label = "loop all";
+    // The DynamicCombo replaces this toggle on every count change.
+    if (!loopWidget.h3Callback) {
+        const callback = loopWidget.callback;
+        loopWidget.callback = function () {
+            const result = callback?.apply(this, arguments);
+            refresh(batch);
+            return result;
+        };
+        loopWidget.h3Callback = true;
+    }
+    const gesture = batch.inputs.find(slot => slot.name === "cycles");
+    const cycles = count - 1 + Number(loop);
+    gesture.label = schedule
+        ? `FLF #${schedule.id} · ${count} images · ${cycles} request${cycles === 1 ? "" : "s"}${loop ? " · loop" : ""}`
+        : "Drop FLF cycles here";
+    resize(batch, count, loop);
+    if (!schedule) return;
+    for (let i = 1; i <= count; i++) {
+        mirror(schedule, imageName(i), batch);
+        if (i < count) wire(batch, i - 1, schedule, promptName(i));
+    }
+    if (loop) wire(batch, count - 1, schedule, "loop_prompt");
+}
+
+function attach(batch, schedule) {
+    if (!batch.graph || schedule.graph !== batch.graph) return;
+    const old = linkedSchedule(batch);
+    if (old && old !== schedule) {
+        for (const input of old.inputs) {
+            if (source(old, input.name)?.origin_id === batch.id) old.disconnectInput(old.findInputSlot(input.name));
+        }
+    }
+    const previous = source(schedule, promptName(1));
+    const gemini = previous && schedule.graph.getNodeById(previous.origin_id);
+    if (gemini?.type === "GeminiNodeV3" && !source(batch, "shared_prompt") &&
+        !widget(batch, "shared_prompt").value && source(gemini, "model.prompt")) {
+        mirror(gemini, "model.prompt", batch, "shared_prompt");
+    }
+    const shared = widget(schedule, "shared_prompt");
+    if (shared.value) {
+        shared.value = false;
+        shared.callback?.(false);
+    }
+    if (!widget(schedule, "loop_all").value) {
+        const closing = source(schedule, "loop_prompt");
+        if (closing && schedule.graph.getNodeById(closing.origin_id)?.type === "GeminiNodeV3") {
+            schedule.disconnectInput(schedule.findInputSlot("loop_prompt"));
+        }
+    }
+    batch.properties.h3_flf_sync = true;
+    refresh(batch, schedule);
+}
+
+// FLF already depends on these strings. Treat the reverse drag as a wiring
+// gesture only. The first forward prompt link identifies the schedule on reload.
+function setupBatch(batch) {
+    batch.addInput("cycles", "INT", { tooltip: "Drop FLF cycles here to sync images and wire the motion prompts." });
+    layoutPairs(batch);
+    const original = batch.onConnectInput;
+    batch.onConnectInput = function (index, type, output, from, slot) {
+        if (this.inputs[index]?.name !== "cycles") return original?.apply(this, arguments) ?? true;
+        if (from.type === FLF && slot === 2) queueMicrotask(() => attach(this, from));
+        return false;
+    };
+    const count = widget(batch, "image_count");
+    const change = count.callback;
+    count.callback = function () {
+        const result = change?.apply(this, arguments);
+        widget(batch, "image_count.loop_all").value = batch.h3Loop;
+        refresh(batch);
+        return result;
+    };
+    const configure = batch.onConfigure;
+    batch.onConfigure = function () {
+        const result = configure?.apply(this, arguments);
+        queueMicrotask(() => refresh(this));
+        return result;
+    };
+    const connections = batch.onConnectionsChange;
+    batch.onConnectionsChange = function (side, slot) {
+        const result = connections?.apply(this, arguments);
+        if ((side === 2 && slot === 0) || (side === 1 && this.inputs[slot]?.name === "shared_prompt")) {
+            queueMicrotask(() => refresh(this));
+        }
+        return result;
+    };
+    refresh(batch);
+}
+
+function watchSchedule(schedule) {
+    let pending = false;
+    function scheduleRefresh() {
+        if (pending) return;
+        pending = true;
+        queueMicrotask(() => {
+            pending = false;
+            const link = schedule.graph && source(schedule, promptName(1));
+            const batch = link && schedule.graph.getNodeById(link.origin_id);
+            if (batch?.type === BATCH && batch.properties.h3_flf_sync) refresh(batch, schedule);
+        });
+    }
+    for (const name of ["image_count", "loop_all"]) {
+        const control = widget(schedule, name);
+        const callback = control.callback;
+        control.callback = function () {
+            const result = callback?.apply(this, arguments);
+            scheduleRefresh();
+            return result;
+        };
+    }
+    const connections = schedule.onConnectionsChange;
+    schedule.onConnectionsChange = function (side, slot) {
+        const result = connections?.apply(this, arguments);
+        if (side === 1 && this.inputs[slot]?.type === "IMAGE") scheduleRefresh();
+        return result;
+    };
+}
+
+app.registerExtension({
+    name: "H3Experiments.GeminiFLFBatch",
+    nodeCreated(node) {
+        if (node.comfyClass === BATCH) setupBatch(node);
+        if (node.comfyClass === FLF) watchSchedule(node);
+    },
+});

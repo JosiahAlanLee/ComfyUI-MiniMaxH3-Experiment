@@ -136,6 +136,13 @@ entry point. Node schemas and their nearby implementation stay together.
   the native Autogrow image sockets beside their transition sections. Shared
   prompt mode uses one text draft for all pair-specific encodings; the frontend
   keeps controls above the sections and hides the unused prompt widgets.
+- [`gemini_batch.py`](../conditioning/gemini_batch.py) uses the installed Gemini
+  Partner Node's text request helper with the two ordered FLF stills per call.
+  [`web/gemini_batch.js`](../web/gemini_batch.js) treats a cycles drop as a
+  wiring command and tracks the schedule through the first forward prompt link.
+  The image count and loop flag are serialized as real inputs for caching.
+  Output slots are zero-based in the API and the UI shows only active pairs.
+  `tests/test_gemini_batch.py` mocks both media upload and provider transport.
 - [`flf_motion.py`](../conditioning/flf_motion.py): optional signed endpoint
   inset metadata for FLF schedules; `prepare_prompt_blends` applies it to
   absolute anchor positions. Direct two-guide conditioning shifts only the later
