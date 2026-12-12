@@ -1,3 +1,4 @@
+from contextvars import ContextVar
 import copy
 import hashlib
 import math
@@ -11,7 +12,7 @@ import comfy.model_management
 import comfy.model_patcher
 import comfy.ops
 import comfy.utils
-from comfy.patcher_extension import PatcherInjection
+from comfy.patcher_extension import PatcherInjection, WrappersMP
 from comfy.weight_adapter.base import WeightAdapterBase
 from comfy.weight_adapter.bypass import BypassForwardHook, BypassInjectionManager
 from comfy.weight_adapter.lora import LoRAAdapter
@@ -26,6 +27,7 @@ CATEGORY = "MiniMax H3 Experiments/sampling"
 PATCH_KEY = "h3_bypass_lora"
 PATCH_PREFIX = f"{PATCH_KEY}:"
 _MODULE_INFO_ATTRS = ("is_conv", "conv_dim", "kernel_size", "in_channels", "out_channels", "kw_dict")
+_SIGMA_EPS = 1e-6
 
 
 def _is_plain_linear_lora(adapter):
@@ -76,6 +78,7 @@ def _fuse_linear_entries(entries):
         comfy.ops.manual_cast.Linear(fused_up.shape[1], out_features, bias=False, device="meta", dtype=common_dtype),
     )
     factors.load_state_dict({"0.weight": fused_down, "1.weight": fused_up}, assign=True)
+    factors.requires_grad_(False)
     return factors
 
 
@@ -95,26 +98,86 @@ def _move_weights_to_device(weights, device):
     return weights
 
 
+def _scalar_float(value):
+    if value is None:
+        return None
+    if isinstance(value, torch.Tensor):
+        if value.numel() == 0:
+            return None
+        return float(value.detach().flatten()[0].item())
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        return float(value)
+    return None
+
+
+def _extract_sigma(transformer_options, timestep):
+    if isinstance(transformer_options, dict):
+        sigma = _scalar_float(transformer_options.get("sigmas"))
+        if sigma is not None:
+            return sigma
+    t_val = _scalar_float(timestep)
+    if t_val is not None:
+        return t_val / 1000.0
+    return None
+
+
+def _is_full_sigma_range(start_sigma, end_sigma):
+    return start_sigma >= 1.0 and end_sigma <= 0.0
+
+
+def _sigma_in_window(sigma, start_sigma, end_sigma):
+    if sigma is None or _is_full_sigma_range(start_sigma, end_sigma):
+        return True
+    return (end_sigma - _SIGMA_EPS) <= sigma <= (start_sigma + _SIGMA_EPS)
+
+
+class _SigmaGate:
+    """Propagates the active scalar denoising sigma into bypass hooks via ContextVar."""
+
+    def __init__(self):
+        self.sigma = ContextVar(PATCH_KEY, default=None)
+
+    def forward(self, executor, x, timestep, context, transformer_options, **kwargs):
+        sigma = _extract_sigma(transformer_options, timestep)
+        token = self.sigma.set(sigma)
+        try:
+            return executor(x, timestep, context, transformer_options, **kwargs)
+        finally:
+            self.sigma.reset(token)
+
+
 class StackedBypassAdapter(WeightAdapterBase):
     """Applies one or more stacked LoRA adapters in float bypass mode on a single module."""
 
-    def __init__(self, factors, extras=()):
-        self.factors = factors
-        self.extras = tuple((copy.copy(adapter), float(strength)) for adapter, strength in extras)
+    def __init__(self, groups, sigma_gate=None):
+        self.groups = tuple(
+            (
+                float(start_sigma),
+                float(end_sigma),
+                factors,
+                tuple((copy.copy(adapter), float(strength)) for adapter, strength in extras),
+            )
+            for start_sigma, end_sigma, factors, extras in groups
+        )
+        self.sigma_gate = sigma_gate
 
     def bypass_forward(self, original_forward, x, *args, **kwargs):
         out = original_forward(x, *args, **kwargs)
-        if self.factors is not None:
-            out = out + self.factors(x)
-        for adapter, strength in self.extras:
-            local = copy.copy(adapter)
-            local.multiplier = strength
-            for attr in _MODULE_INFO_ATTRS:
-                if hasattr(self, attr):
-                    setattr(local, attr, getattr(self, attr))
-            if hasattr(local, "weights") and local.weights is not None:
-                local.weights = _move_weights_to_device(local.weights, x.device)
-            out = out + local.h(x, out)
+        sigma = self.sigma_gate.sigma.get() if self.sigma_gate is not None else None
+        for start_sigma, end_sigma, factors, extras in self.groups:
+            if not _sigma_in_window(sigma, start_sigma, end_sigma):
+                continue
+            if factors is not None:
+                out = out + factors(x)
+            for adapter, strength in extras:
+                local = copy.copy(adapter)
+                local.multiplier = strength
+                for attr in _MODULE_INFO_ATTRS:
+                    if hasattr(self, attr):
+                        setattr(local, attr, getattr(self, attr))
+                if hasattr(local, "weights") and local.weights is not None:
+                    local.weights = _move_weights_to_device(local.weights, x.device)
+                out = out + local.h(x, out)
         return out
 
 
@@ -185,10 +248,14 @@ def _stack_injection_key(stack, extra_tag=""):
     if extra_tag:
         digest.update(extra_tag.encode("utf-8"))
         digest.update(b"\x1d")
-    for source_id, strength, adapters in stack:
+    for source_id, strength, start_sigma, end_sigma, adapters in stack:
         digest.update(str(source_id).encode("utf-8"))
         digest.update(b"\x00")
         digest.update(repr(float(strength)).encode("ascii"))
+        digest.update(b"\x00")
+        digest.update(repr(float(start_sigma)).encode("ascii"))
+        digest.update(b"\x00")
+        digest.update(repr(float(end_sigma)).encode("ascii"))
         digest.update(b"\x00")
         for key in sorted(adapters):
             digest.update(key.encode("utf-8"))
@@ -202,6 +269,7 @@ def _clear_prior_bypass_keys(patched):
         patched.remove_injections(key)
     for key in [k for k in patched.additional_models if k.startswith(PATCH_PREFIX)]:
         patched.additional_models.pop(key, None)
+    patched.remove_wrappers_with_key(WrappersMP.DIFFUSION_MODEL, PATCH_KEY)
 
 
 def _validate_strength(strength_model):
@@ -210,12 +278,30 @@ def _validate_strength(strength_model):
     return float(strength_model)
 
 
+def _validate_sigma_window(start_sigma, end_sigma):
+    start_sigma = 1.0 if start_sigma is None else start_sigma
+    end_sigma = 0.0 if end_sigma is None else end_sigma
+    for name, val in (("start_sigma", start_sigma), ("end_sigma", end_sigma)):
+        if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
+            raise ValueError(f"{name} must be a finite number in [0.0, 1.0], got {val!r}.")
+        if val < 0.0 or val > 1.0:
+            raise ValueError(f"{name} must be in [0.0, 1.0], got {val!r}.")
+    start_f = float(start_sigma)
+    end_f = float(end_sigma)
+    if start_f < end_f:
+        raise ValueError(
+            f"start_sigma ({start_f}) must be >= end_sigma ({end_f}) because denoising runs from 1.0 down to 0.0."
+        )
+    return start_f, end_f
+
+
 def _module_key(weight_key):
     return weight_key[:-7] if weight_key.endswith(".weight") else weight_key
 
 
-def apply_bypass_lora(model, loaded_patches, strength_model, source_id):
+def apply_bypass_lora(model, loaded_patches, strength_model, source_id, start_sigma=1.0, end_sigma=0.0):
     strength_model = _validate_strength(strength_model)
+    start_sigma, end_sigma = _validate_sigma_window(start_sigma, end_sigma)
     if strength_model == 0.0:
         return model
 
@@ -231,6 +317,12 @@ def apply_bypass_lora(model, loaded_patches, strength_model, source_id):
 
     if not bypass_adapters and not regular_patches:
         raise ValueError(f"No compatible LoRA weights found in {source_id}.")
+
+    if regular_patches and not _is_full_sigma_range(start_sigma, end_sigma):
+        raise ValueError(
+            f"Sigma gating (start_sigma={start_sigma}, end_sigma={end_sigma}) is not supported for "
+            f"non-adapter regular patches in {source_id}."
+        )
 
     patched = model.clone()
 
@@ -248,33 +340,40 @@ def apply_bypass_lora(model, loaded_patches, strength_model, source_id):
         patched.attachments[f"{PATCH_KEY}_prior_stock"] = tuple(prior_stock)
 
     prev_stack = patched.attachments.get(PATCH_KEY, ())
-    new_stack = prev_stack + ((source_id, strength_model, bypass_adapters),)
+    new_stack = prev_stack + ((source_id, strength_model, start_sigma, end_sigma, bypass_adapters),)
     patched.attachments[PATCH_KEY] = new_stack
     _clear_prior_bypass_keys(patched)
 
+    has_sigma_gate = any(not _is_full_sigma_range(s_hi, s_lo) for _, _, s_hi, s_lo, _ in new_stack)
+    sigma_gate = _SigmaGate() if has_sigma_gate else None
+
     grouped = {}
-    for _, strength, adapters in new_stack:
+    for _, strength, s_hi, s_lo, adapters in new_stack:
+        window = (s_hi, s_lo)
         for key, adapter in adapters.items():
-            grouped.setdefault(key, []).append((adapter, strength))
+            grouped.setdefault(key, {}).setdefault(window, []).append((adapter, strength))
 
     bank = torch.nn.ModuleList()
     manager = _ChainSafeBypassManager()
     for key in sorted(grouped):
-        entries = grouped[key]
-        linear_entries = []
-        extra_entries = []
-        for adapter, strength in entries:
-            if _is_plain_linear_lora(adapter):
-                linear_entries.append((adapter, strength))
-            else:
-                extra_entries.append((adapter, strength))
+        window_groups = []
+        for (s_hi, s_lo), entries in grouped[key].items():
+            linear_entries = []
+            extra_entries = []
+            for adapter, strength in entries:
+                if _is_plain_linear_lora(adapter):
+                    linear_entries.append((adapter, strength))
+                else:
+                    extra_entries.append((adapter, strength))
 
-        factors = _fuse_linear_entries(linear_entries) if linear_entries else None
-        if factors is None and not extra_entries:
-            continue
-        if factors is not None:
-            bank.append(factors)
-        manager.add_adapter(key, StackedBypassAdapter(factors, extra_entries))
+            factors = _fuse_linear_entries(linear_entries) if linear_entries else None
+            if factors is None and not extra_entries:
+                continue
+            if factors is not None:
+                bank.append(factors)
+            window_groups.append((s_hi, s_lo, factors, extra_entries))
+        if window_groups:
+            manager.add_adapter(key, StackedBypassAdapter(window_groups, sigma_gate=sigma_gate))
 
     injections = manager.create_injections(patched.model)
     if manager.get_hook_count() == 0:
@@ -284,6 +383,8 @@ def apply_bypass_lora(model, loaded_patches, strength_model, source_id):
     extra_tag = f"stock:{len(prior_stock)}" if prior_stock else ""
     stack_key = _stack_injection_key(new_stack, extra_tag=extra_tag)
     patched.set_injections(stack_key, wrapped)
+    if sigma_gate is not None:
+        patched.add_wrapper_with_key(WrappersMP.DIFFUSION_MODEL, PATCH_KEY, sigma_gate.forward)
     if len(bank) > 0:
         weights = comfy.model_patcher.ModelPatcher(bank, patched.load_device, patched.offload_device)
         patched.set_additional_models(stack_key, [weights])
@@ -291,8 +392,9 @@ def apply_bypass_lora(model, loaded_patches, strength_model, source_id):
     return patched
 
 
-def load_bypass_lora(model, lora_name, strength_model):
+def load_bypass_lora(model, lora_name, strength_model, start_sigma=1.0, end_sigma=0.0):
     strength_model = _validate_strength(strength_model)
+    start_sigma, end_sigma = _validate_sigma_window(start_sigma, end_sigma)
     if strength_model == 0.0:
         return model
     path = resolve_lora_path(lora_name)
@@ -304,7 +406,7 @@ def load_bypass_lora(model, lora_name, strength_model):
     key_map = comfy.lora.model_lora_keys_unet(model.model, {})
     converted = comfy.lora_convert.convert_lora(state)
     loaded = comfy.lora.load_lora(converted, key_map)
-    return apply_bypass_lora(model, loaded, strength_model, source_id)
+    return apply_bypass_lora(model, loaded, strength_model, source_id, start_sigma=start_sigma, end_sigma=end_sigma)
 
 
 class H3BypassLoRA(io.ComfyNode):
@@ -345,6 +447,24 @@ class H3BypassLoRA(io.ComfyNode):
                     step=0.01,
                     tooltip="LoRA multiplier. 0 skips this LoRA; negative values invert its contribution.",
                 ),
+                io.Float.Input(
+                    "start_sigma",
+                    default=1.0,
+                    min=0.0,
+                    max=1.0,
+                    step=0.01,
+                    optional=True,
+                    tooltip="Highest sigma (1.0 = pure noise start) where this LoRA is active. Leave at 1.0 for full-range.",
+                ),
+                io.Float.Input(
+                    "end_sigma",
+                    default=0.0,
+                    min=0.0,
+                    max=1.0,
+                    step=0.01,
+                    optional=True,
+                    tooltip="Lowest sigma (0.0 = final clean step) where this LoRA stays active. E.g. 0.60 turns a high-noise motion LoRA off for low-noise refinement.",
+                ),
             ],
             outputs=[
                 io.Model.Output(),
@@ -352,5 +472,7 @@ class H3BypassLoRA(io.ComfyNode):
         )
 
     @classmethod
-    def execute(cls, model, lora_name, strength_model) -> io.NodeOutput:
-        return io.NodeOutput(load_bypass_lora(model, lora_name, strength_model))
+    def execute(cls, model, lora_name, strength_model, start_sigma=1.0, end_sigma=0.0) -> io.NodeOutput:
+        return io.NodeOutput(
+            load_bypass_lora(model, lora_name, strength_model, start_sigma=start_sigma, end_sigma=end_sigma)
+        )

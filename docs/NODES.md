@@ -15,6 +15,7 @@ injection key when chained), **H3 Bypass LoRA Loader**:
 
 - Leaves base quantized weights completely untouched (`y = base_forward(x) + sum_i B_i(A_i(x))` in compute dtype).
 - Safely chains any number of nodes (`Model -> H3 Bypass LoRA Loader -> H3 Bypass LoRA Loader -> ...`) by compiling the full stack into a single atomic bypass hook per module, keeping branch isolation (e.g., `SplitSigmas` handoffs) and hook ejection clean.
+- Supports optional per-LoRA **`start_sigma`** / **`end_sigma`** gating (`1.0 → 0.0` denoising domain, defaults `1.0` / `0.0` for zero-overhead full-range) so high-noise motion LoRAs (e.g. `1.0 → 0.60`) and low-noise realism LoRAs (e.g. `0.75 → 0.0`) can be scheduled cleanly inside both single-clip samplers and multi-cycle `H3 Flow Continuation Sampler`.
 - Stores fused low-rank factors in ComfyUI-managed `additional_models` so native load/offload and low-VRAM memory management apply automatically.
 
 ## H3 Custom Sigmas

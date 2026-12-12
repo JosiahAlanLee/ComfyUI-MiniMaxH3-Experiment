@@ -11,10 +11,22 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 import comfy.model_management
+import comfy.nested_tensor
 import comfy.ops
+import comfy.samplers
 from comfy.model_patcher import ModelPatcher
+from comfy.patcher_extension import WrappersMP
 from comfy.weight_adapter.bypass import BypassInjectionManager
 from comfy.weight_adapter.lora import LoRAAdapter
+from comfy_extras.nodes_custom_sampler import (
+    DisableNoise,
+    Guider_Basic,
+    KSamplerSelect,
+    Noise_RandomNoise,
+    SamplerCustomAdvanced,
+    SplitSigmas,
+)
+from comfy_extras.nodes_minimax_h3 import video_latent_t
 
 BypassLoRANode = harness.pack.NODE_CLASS_MAPPINGS["H3ExperimentsBypassLoRA"]
 bypass_mod = harness.pack.sampling.bypass_lora
@@ -82,6 +94,10 @@ class BypassLoRATests(unittest.TestCase):
         self.assertEqual(v1.output, ["MODEL"])
         required = v1.input["required"]
         self.assertEqual(list(required.keys()), ["model", "lora_name", "strength_model"])
+        optional = v1.input["optional"]
+        self.assertEqual(list(optional.keys()), ["start_sigma", "end_sigma"])
+        self.assertEqual(optional["start_sigma"][1]["default"], 1.0)
+        self.assertEqual(optional["end_sigma"][1]["default"], 0.0)
 
     def test_single_and_chained_three_loras_exact_math_and_clean_ejection(self):
         base = reg_tests.tiny_model()
@@ -283,6 +299,10 @@ class BypassLoRATests(unittest.TestCase):
                  patch.object(bypass_mod.folder_paths, "get_folder_paths", return_value=[tmpdir]):
                 m1 = BypassLoRANode.execute(patcher, "l1.safetensors", 1.0).result[0]
                 m2 = BypassLoRANode.execute(m1, "l2.safetensors", 0.8).result[0]
+                m_gated_node = BypassLoRANode.execute(
+                    m1, "l2.safetensors", 0.8, start_sigma=0.75, end_sigma=0.0
+                ).result[0]
+                self.assertIn(bypass_mod.PATCH_KEY, m_gated_node.wrappers.get(WrappersMP.DIFFUSION_MODEL, {}))
 
                 # Path traversal must be rejected.
                 with self.assertRaises(ValueError):
@@ -400,6 +420,284 @@ class BypassLoRATests(unittest.TestCase):
             rtol=1e-5,
         )
         torch.testing.assert_close(proj(x), y_base, atol=0.0, rtol=0.0)
+
+    def test_sigma_gating_validation_fast_path_and_clone_identity(self):
+        base = reg_tests.tiny_model()
+        patcher = ModelPatcher(base, torch.device("cpu"), torch.device("cpu"))
+        proj = base.diffusion_model.blocks[0].attn.qkv_proj
+        key = "diffusion_model.blocks.0.attn.qkv_proj.weight"
+        norm_key = "diffusion_model.blocks.0.norm1.weight"
+        a1 = _make_lora_adapter(proj.out_features, proj.in_features, seed=81)
+        a2 = _make_lora_adapter(proj.out_features, proj.in_features, seed=82)
+        bias_diff = ("diff", (torch.ones_like(base.diffusion_model.blocks[0].norm1.weight) * 0.1,))
+
+        # Invalid sigma windows fail clearly.
+        for bad_start, bad_end in (
+            (0.4, 0.6),
+            (-0.01, 0.0),
+            (1.01, 0.0),
+            (1.0, -0.1),
+            (float("nan"), 0.0),
+            (1.0, float("inf")),
+            (True, 0.0),
+            (1.0, False),
+        ):
+            with self.assertRaises(ValueError):
+                bypass_mod.apply_bypass_lora(patcher, {key: a1}, 1.0, "bad_sig", start_sigma=bad_start, end_sigma=bad_end)
+
+        # Bounded sigma range with regular (non-adapter) patches must fail clearly.
+        with self.assertRaisesRegex(ValueError, "Sigma gating"):
+            bypass_mod.apply_bypass_lora(patcher, {key: a1, norm_key: bias_diff}, 1.0, "reg_gated", start_sigma=1.0, end_sigma=0.6)
+
+        # Full-range fast path installs ZERO DIFFUSION_MODEL wrapper.
+        m_full = bypass_mod.apply_bypass_lora(patcher, {key: a1}, 1.0, "a1", start_sigma=1.0, end_sigma=0.0)
+        m_full2 = bypass_mod.apply_bypass_lora(m_full, {key: a2}, 0.8, "a2", start_sigma=None, end_sigma=None)
+        self.assertNotIn(bypass_mod.PATCH_KEY, m_full.wrappers.get(WrappersMP.DIFFUSION_MODEL, {}))
+        self.assertNotIn(bypass_mod.PATCH_KEY, m_full2.wrappers.get(WrappersMP.DIFFUSION_MODEL, {}))
+
+        # Gated LoRA installs exactly one DIFFUSION_MODEL wrapper and alters clone_has_same_weights.
+        m_gated = bypass_mod.apply_bypass_lora(patcher, {key: a1}, 1.0, "a1", start_sigma=1.0, end_sigma=0.60)
+        m_gated_dup = bypass_mod.apply_bypass_lora(patcher, {key: a1}, 1.0, "a1", start_sigma=1.0, end_sigma=0.60)
+        m_gated_other = bypass_mod.apply_bypass_lora(patcher, {key: a1}, 1.0, "a1", start_sigma=0.75, end_sigma=0.0)
+        self.assertIn(bypass_mod.PATCH_KEY, m_gated.wrappers.get(WrappersMP.DIFFUSION_MODEL, {}))
+        self.assertFalse(m_full.clone_has_same_weights(m_gated))
+        self.assertFalse(m_gated.clone_has_same_weights(m_gated_other))
+        self.assertTrue(m_gated.clone_has_same_weights(m_gated_dup))
+
+        # Two LoRAs sharing the exact same bounded window still fuse into one Sequential factor group.
+        m_same_win = bypass_mod.apply_bypass_lora(m_gated, {key: a2}, 0.5, "a2", start_sigma=1.0, end_sigma=0.60)
+        add_models = next(iter(m_same_win.additional_models.values()))
+        self.assertEqual(len(add_models[0].model), 1)
+        self.assertEqual(add_models[0].model[0][0].weight.shape[0], a1.weights[1].shape[0] + a2.weights[1].shape[0])
+
+    def test_multi_window_sigma_gating_exact_math_fallback_and_contextvar_reset(self):
+        base = reg_tests.tiny_model()
+        patcher = ModelPatcher(base, torch.device("cpu"), torch.device("cpu"))
+        proj = base.diffusion_model.blocks[0].attn.qkv_proj
+        orig_fwd = proj.forward
+        key = "diffusion_model.blocks.0.attn.qkv_proj.weight"
+
+        a_hi = _make_lora_adapter(proj.out_features, proj.in_features, rank=2, alpha=2.0, seed=91)
+        a_full = _make_lora_adapter(proj.out_features, proj.in_features, rank=2, alpha=2.0, seed=92)
+        a_lo = _make_lora_adapter(proj.out_features, proj.in_features, rank=2, alpha=2.0, seed=93)
+
+        m = bypass_mod.apply_bypass_lora(patcher, {key: a_hi}, 0.8, "hi", start_sigma=1.0, end_sigma=0.60)
+        m = bypass_mod.apply_bypass_lora(m, {key: a_full}, 1.0, "full", start_sigma=1.0, end_sigma=0.0)
+        m = bypass_mod.apply_bypass_lora(m, {key: a_lo}, 0.6, "lo", start_sigma=0.75, end_sigma=0.0)
+
+        # Separate reference models for exact per-sigma comparison on real MiniMaxH3 forward.
+        m_ab = bypass_mod.apply_bypass_lora(
+            bypass_mod.apply_bypass_lora(patcher, {key: a_hi}, 0.8, "hi"),
+            {key: a_full}, 1.0, "full",
+        )
+        m_abc = bypass_mod.apply_bypass_lora(m_ab, {key: a_lo}, 0.6, "lo")
+        m_bc = bypass_mod.apply_bypass_lora(
+            bypass_mod.apply_bypass_lora(patcher, {key: a_full}, 1.0, "full"),
+            {key: a_lo}, 0.6, "lo",
+        )
+
+        x = torch.randn(4, proj.in_features, dtype=torch.float32)
+        y_base = proj(x)
+        wrapper = m.wrappers[WrappersMP.DIFFUSION_MODEL][bypass_mod.PATCH_KEY][0]
+        gate = wrapper.__self__
+
+        # Track that out-of-window groups skip their matmul entirely.
+        add_bank = next(iter(m.additional_models.values()))[0].model
+        self.assertEqual(len(add_bank), 3)  # 3 distinct windows on qkv_proj: hi, full, lo
+        call_counts = [0, 0, 0]
+        for idx, seq_mod in enumerate(add_bank):
+            orig_seq_fwd = seq_mod.forward
+            def _make_spy(i, fn):
+                def _spy(inp):
+                    call_counts[i] += 1
+                    return fn(inp)
+                return _spy
+            seq_mod.forward = _make_spy(idx, orig_seq_fwd)
+
+        m.inject_model()
+        try:
+            # 1) Explicit transformer_options["sigmas"] path:
+            for sigma_val, expected_delta, exp_calls in (
+                (0.90, _expected_delta(a_hi, 0.8, x) + _expected_delta(a_full, 1.0, x), [1, 1, 0]),
+                (0.65, _expected_delta(a_hi, 0.8, x) + _expected_delta(a_full, 1.0, x) + _expected_delta(a_lo, 0.6, x), [1, 1, 1]),
+                (0.49, _expected_delta(a_full, 1.0, x) + _expected_delta(a_lo, 0.6, x), [0, 1, 1]),
+            ):
+                call_counts[:] = [0, 0, 0]
+                y_got = wrapper(
+                    lambda *_a, **_kw: proj(x),
+                    None,
+                    torch.tensor([sigma_val * 1000.0]),
+                    None,
+                    {"sigmas": torch.tensor([sigma_val])},
+                )
+                torch.testing.assert_close(y_got, y_base + expected_delta, atol=1e-5, rtol=1e-5)
+                self.assertEqual(call_counts, exp_calls)
+                self.assertIsNone(gate.sigma.get())
+
+            # 2) Fallback path when "sigmas" is absent from transformer_options (uses timestep / 1000.0):
+            y_fb = wrapper(
+                lambda *_a, **_kw: proj(x),
+                None,
+                torch.tensor([490.0]),
+                None,
+                {},
+            )
+            torch.testing.assert_close(
+                y_fb,
+                y_base + _expected_delta(a_full, 1.0, x) + _expected_delta(a_lo, 0.6, x),
+                atol=1e-5,
+                rtol=1e-5,
+            )
+            self.assertIsNone(gate.sigma.get())
+
+            # 3) ContextVar resets cleanly even when inner forward raises:
+            def _boom(*_a, **_kw):
+                self.assertAlmostEqual(gate.sigma.get(), 0.49, places=5)
+                raise RuntimeError("boom")
+
+            with self.assertRaisesRegex(RuntimeError, "boom"):
+                wrapper(_boom, None, torch.tensor([490.0]), None, {"sigmas": torch.tensor([0.49])})
+            self.assertIsNone(gate.sigma.get())
+        finally:
+            m.eject_model()
+
+        self.assertEqual(proj.forward, orig_fwd)
+        self.assertFalse(getattr(proj, "comfy_force_forward", False))
+
+        # 4) Verify full apply_model end-to-end exact agreement with m_ab / m_abc / m_bc:
+        fixture = reg_tests.RegionalAttentionTests()
+        fixture.setUp()
+        emb, _ = fixture.conditions[0]
+        ctx = base.diffusion_model.preprocess_text_embeds(emb.to(dtype=torch.float32))
+        vx = torch.randn(1, 24, 2, 4, 6, dtype=torch.float32)
+        ax = torch.randn(1, 32, 2, 10, dtype=torch.float32)
+        packed, shapes = comfy.utils.pack_latents((vx, ax))
+
+        def eval_model(mp, sigma_val):
+            mp.inject_model()
+            try:
+                to = {"sigmas": torch.tensor([sigma_val]), "wrappers": mp.wrappers}
+                return mp.model.apply_model(
+                    packed,
+                    torch.tensor([sigma_val]),
+                    c_crossattn=ctx,
+                    transformer_options=to,
+                    latent_shapes=shapes,
+                    minimax_payload={"audio_scale": 1.0},
+                )
+            finally:
+                mp.eject_model()
+
+        torch.testing.assert_close(eval_model(m, 0.90), eval_model(m_ab, 0.90), atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(eval_model(m, 0.65), eval_model(m_abc, 0.65), atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(eval_model(m, 0.49), eval_model(m_bc, 0.49), atol=1e-5, rtol=1e-5)
+
+    def test_end_to_end_split_sigmas_parity_and_flow_continuation(self):
+        fixture = reg_tests.RegionalAttentionTests()
+        fixture.setUp()
+        base = reg_tests.tiny_model()
+        patcher = ModelPatcher(base, torch.device("cpu"), torch.device("cpu"))
+
+        proj_qkv = base.diffusion_model.blocks[0].attn.qkv_proj
+        proj_out = base.diffusion_model.blocks[0].attn.out_proj
+        k_qkv = "diffusion_model.blocks.0.attn.qkv_proj.weight"
+        k_out = "diffusion_model.blocks.0.attn.out_proj.weight"
+
+        # High-noise LoRA (active >= 0.60) + full-range Turbo-like LoRA (active everywhere).
+        lora_motion = {
+            k_qkv: _make_lora_adapter(proj_qkv.out_features, proj_qkv.in_features, rank=2, alpha=2.0, seed=101),
+            k_out: _make_lora_adapter(proj_out.out_features, proj_out.in_features, rank=2, alpha=2.0, seed=102),
+        }
+        lora_turbo = {
+            k_qkv: _make_lora_adapter(proj_qkv.out_features, proj_qkv.in_features, rank=2, alpha=2.0, seed=103),
+            k_out: _make_lora_adapter(proj_out.out_features, proj_out.in_features, rank=2, alpha=2.0, seed=104),
+        }
+
+        m_gated = bypass_mod.apply_bypass_lora(patcher, lora_motion, 0.8, "motion", start_sigma=1.0, end_sigma=0.60)
+        m_gated = bypass_mod.apply_bypass_lora(m_gated, lora_turbo, 1.0, "turbo", start_sigma=1.0, end_sigma=0.0)
+
+        m_stage1 = bypass_mod.apply_bypass_lora(patcher, lora_motion, 0.8, "motion")
+        m_stage1 = bypass_mod.apply_bypass_lora(m_stage1, lora_turbo, 1.0, "turbo")
+        m_stage2 = bypass_mod.apply_bypass_lora(patcher, lora_turbo, 1.0, "turbo")
+
+        emb, meta = fixture.conditions[0]
+        cond = [[emb, {k: v for k, v in meta.items() if k not in ("mask", "mask_strength", "strength")}]]
+
+        def make_latent(frames=22):
+            return {
+                "samples": comfy.nested_tensor.NestedTensor((
+                    torch.zeros(1, 24, video_latent_t(frames), 4, 6),
+                    torch.zeros(1, 32, 2, harness.pack.sampling.continuation.audio_tick(frames)),
+                ))
+            }
+
+        sigmas = torch.tensor([1.0, 0.85, 0.65, 0.49, 0.0], dtype=torch.float32)
+        sampler = KSamplerSelect.execute("euler").result[0]
+
+        # 1) Single-pass sigma-gated BypassLoRA vs 2-stage SplitSigmas (step=3 splits at 0.49 < 0.60).
+        g_gated = Guider_Basic(m_gated)
+        g_gated.set_conds(cond)
+        out_gated = SamplerCustomAdvanced.execute(
+            Noise_RandomNoise(31415), g_gated, sampler, sigmas, make_latent(22)
+        ).result[0]["samples"]
+
+        hi_sig, lo_sig = SplitSigmas.execute(sigmas, 3).result
+        g_s1 = Guider_Basic(m_stage1)
+        g_s1.set_conds(cond)
+        mid_lat = SamplerCustomAdvanced.execute(
+            Noise_RandomNoise(31415), g_s1, sampler, hi_sig, make_latent(22)
+        ).result[0]
+        g_s2 = Guider_Basic(m_stage2)
+        g_s2.set_conds(cond)
+        out_split = SamplerCustomAdvanced.execute(
+            DisableNoise.execute().result[0], g_s2, sampler, lo_sig, mid_lat
+        ).result[0]["samples"]
+
+        # Ungated baseline (motion stays ON at 0.49) must differ noticeably from gated/split.
+        g_ungated = Guider_Basic(m_stage1)
+        g_ungated.set_conds(cond)
+        out_ungated = SamplerCustomAdvanced.execute(
+            Noise_RandomNoise(31415), g_ungated, sampler, sigmas, make_latent(22)
+        ).result[0]["samples"]
+
+        for s_g, s_sp, s_u in zip(out_gated.tensors, out_split.tensors, out_ungated.tensors):
+            torch.testing.assert_close(s_g, s_sp, atol=1e-6, rtol=1e-6)
+            self.assertGreater((s_g - s_u).abs().max().item(), 1e-5)
+
+        # 2) Multi-cycle H3FlowContinuationSampler verifies sigma gating works cleanly across cycles.
+        seen_sigmas = []
+        fc_node = harness.pack.sampling.flow_continuation.H3FlowContinuationSampler()
+        orig_gate = m_gated.wrappers[WrappersMP.DIFFUSION_MODEL][bypass_mod.PATCH_KEY][0]
+        gate_obj = orig_gate.__self__
+
+        def spy_forward(executor, x, timestep, context, transformer_options, **kwargs):
+            sig = bypass_mod._extract_sigma(transformer_options, timestep)
+            seen_sigmas.append((round(sig, 3), bypass_mod._sigma_in_window(sig, 1.0, 0.60)))
+            return orig_gate(executor, x, timestep, context, transformer_options, **kwargs)
+
+        m_fc = m_gated.clone()
+        m_fc.remove_wrappers_with_key(WrappersMP.DIFFUSION_MODEL, bypass_mod.PATCH_KEY)
+        m_fc.add_wrapper_with_key(WrappersMP.DIFFUSION_MODEL, bypass_mod.PATCH_KEY, spy_forward)
+        g_fc = Guider_Basic(m_fc)
+        g_fc.set_conds(cond)
+
+        fc_sigmas = torch.tensor([1.0, 0.70, 0.45, 0.0], dtype=torch.float32)
+        fc_out, fc_state, _ = fc_node.sample(
+            Noise_RandomNoise(2718),
+            g_fc,
+            fc_sigmas,
+            make_latent(22),
+            cycles=2,
+            context_frames=5,
+            locked_frames=5,
+        )
+        self.assertEqual(fc_state["completed_cycles"], 2)
+        self.assertEqual(
+            seen_sigmas,
+            [(1.0, True), (0.7, True), (0.45, False), (1.0, True), (0.7, True), (0.45, False)],
+        )
+        self.assertIsNone(gate_obj.sigma.get())
+        self.assertEqual(fc_out["samples"].tensors[0].shape[2], video_latent_t(39))
 
 
 if __name__ == "__main__":
