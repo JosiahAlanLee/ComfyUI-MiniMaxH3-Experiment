@@ -216,3 +216,52 @@ test("video length fields stay synchronized after edits, arrows, and reload", as
     assert.equal(seconds.disabled,true);
     node.onExecuted({h3_video_length:[124,124/24]});assert.equal(seconds.value,124/24);
 });
+
+test("flow continuation sampler steps locked_frames through H3 token boundaries capped by context_frames", async () => {
+    const widget = (name, value, min = 0) => ({name, value, options: {min, max: 9999}, onClick(){},
+        setValue(value){ this.value = value; this.callback(value); }});
+    const node = {widgets: [widget("context_frames", 22, 5), widget("locked_frames", 5, 0)],
+        pos: [0, 0], size: [300, 100], inputs: [], setDirtyCanvas(){}};
+    function FlowSampler(){}
+    await globalThis.h3Extensions[0].beforeRegisterNodeDef(FlowSampler, {name: "H3ExperimentsFlowContinuationSampler"});
+    FlowSampler.prototype.onNodeCreated.call(node);
+    const [context, locked] = node.widgets;
+    // Step locked_frames up through every valid boundary inside context=22
+    locked.setValue(0);
+    for (const expected of [1, 5, 9, 13, 17, 18, 22]) {
+        locked.onClick({e: {canvasX: 290}});
+        assert.equal(locked.value, expected);
+    }
+    // At upper cap (22), increment stays clamped at 22
+    locked.incrementValue({});
+    assert.equal(locked.value, 22);
+    // Decrement visits every boundary back down to 0
+    for (const expected of [18, 17, 13, 9, 5, 1, 0]) {
+        locked.decrementValue({});
+        assert.equal(locked.value, expected);
+    }
+    // Typed intermediate values snap identically to Python fit_locked_prefix (ties break lower)
+    for (const [input, expected] of [[2, 1], [3, 1], [4, 5], [6, 5], [7, 5], [8, 9], [10, 9], [11, 9], [12, 13], [20, 18], [50, 22]]) {
+        locked.setValue(input);
+        assert.equal(locked.value, expected);
+    }
+    // Stepping context_frames up to 39 unlocks 26, 30, 34, 35, 39; stepping back to 22 clamps locked_frames cleanly
+    context.incrementValue({});
+    assert.equal(context.value, 39);
+    locked.setValue(30);
+    assert.equal(locked.value, 30);
+    locked.incrementValue({});
+    assert.equal(locked.value, 34);
+    context.decrementValue({});
+    assert.deepEqual([context.value, locked.value], [22, 22]);
+    // Reloading a saved workflow snaps unaligned values cleanly
+    context.value = 38;
+    locked.value = 10;
+    node.onConfigure();
+    assert.deepEqual([context.value, locked.value], [39, 9]);
+    // Linked context_frames lifts the local cap so higher valid boundaries remain selectable
+    node.inputs = [{name: "context_frames", link: 42}];
+    context.value = 22;
+    locked.setValue(35);
+    assert.equal(locked.value, 35);
+});
