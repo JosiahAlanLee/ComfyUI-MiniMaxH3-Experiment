@@ -113,3 +113,22 @@ test("new and legacy workflows restore using schema order", async () => {
     assert.equal(field(legacy, "shared_audio_prompt").value, "");
     assert.equal(field(legacy, "trigger_word").value, "");
 });
+
+test("wired prompt slots serialize empty so bypassed upstream nodes never leak hidden stale text", async () => {
+    const node = new Chain();
+    field(node, "loop_all").setValue(true);
+    field(node, "image_count.prompt_1").setValue("stale hidden text");
+    field(node, "image_count.prompt_2").setValue("visible manual text");
+    field(node, "loop_prompt").setValue("stale loop text");
+    node.inputs.push(
+        {name: "image_count.prompt_1", link: 220},
+        {name: "image_count.prompt_2", link: null},
+        {name: "loop_prompt", link: 307},
+    );
+    assert.equal(field(node, "image_count.prompt_1").serializeValue(), "");
+    assert.equal(field(node, "image_count.prompt_2").serializeValue(), "visible manual text");
+    assert.equal(field(node, "loop_prompt").serializeValue(), "");
+    // Disconnecting restores the visible draft value on serializeValue.
+    node.inputs.find(i => i.name === "image_count.prompt_1").link = null;
+    assert.equal(field(node, "image_count.prompt_1").serializeValue(), "stale hidden text");
+});

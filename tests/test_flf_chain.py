@@ -111,6 +111,77 @@ class FLFChainTests(unittest.TestCase):
         optional_keys = list(H3FLFContinuationSchedule.GET_NODE_INFO_V1()["input"]["optional"].keys())
         self.assertEqual(optional_keys[-2:], ["shared_audio_prompt", "trigger_word"])
 
+    def test_bypassed_or_muted_gemini_prompt_links_fall_back_to_trigger_word_only(self):
+        cls = H3FLFContinuationSchedule
+        fields = {
+            "image_count": "3",
+            "images": {f"image_{i}": img for i, img in enumerate(self.images, 1)},
+            "prompt_1": "stale cow prompt or leaked system prompt",
+            "prompt_2": "manual unwired prompt",
+            "reanchor_junction": False,
+        }
+        workflow = {
+            "nodes": [
+                {"id": 334, "type": "H3ExperimentsGeminiFLFBatch", "mode": 4},
+                {
+                    "id": 233,
+                    "type": "H3ExperimentsFLFContinuationSchedule",
+                    "mode": 0,
+                    "inputs": [
+                        {"name": "image_count.prompt_1", "link": 220},
+                        {"name": "image_count.prompt_2", "link": None},
+                        {"name": "loop_prompt", "link": 307},
+                    ],
+                },
+            ],
+            "links": [
+                [220, 334, 0, 233, 10, "STRING"],
+                [307, 334, 2, 233, 12, "STRING"],
+            ],
+        }
+        hidden = _io.HiddenHolder(
+            unique_id="233", prompt=None, extra_pnginfo={"workflow": workflow},
+            dynprompt=None, auth_token_comfy_org=None, api_key_comfy_org=None,
+        )
+        prev_hidden = getattr(cls, "hidden", None)
+        cls.hidden = hidden
+        try:
+            cls.execute(
+                self.clip, self.vae, 96, 64, 56, fields,
+                shared_prompt=False, loop_all=True, loop_prompt="stale closing prompt",
+                trigger_word="AnimateDiff, ", shared_audio_prompt="Music: hip-hop",
+            )
+            self.assertEqual(
+                [text for text, _ in self.clip.calls],
+                [
+                    "AnimateDiff,\n\nMusic: hip-hop",
+                    "AnimateDiff, manual unwired prompt\n\nMusic: hip-hop",
+                    "AnimateDiff,\n\nMusic: hip-hop",
+                ],
+            )
+            # All 3 image pairs are still passed into Qwen visual encoding.
+            self.assertEqual(len(self.clip.calls), 3)
+            self.assertTrue(all(len(imgs) == 2 for _, imgs in self.clip.calls))
+
+            # Active Gemini (mode=0) passes live prompts through normally.
+            workflow["nodes"][0]["mode"] = 0
+            self.clip.calls.clear()
+            cls.execute(
+                self.clip, self.vae, 96, 64, 56, fields,
+                shared_prompt=False, loop_all=True, loop_prompt="live closing prompt",
+                trigger_word="AnimateDiff, ",
+            )
+            self.assertEqual(
+                [text for text, _ in self.clip.calls],
+                [
+                    "AnimateDiff, stale cow prompt or leaked system prompt",
+                    "AnimateDiff, manual unwired prompt",
+                    "AnimateDiff, live closing prompt",
+                ],
+            )
+        finally:
+            cls.hidden = prev_hidden
+
     def test_shared_prompt_normalized_dispatch(self):
         cls = H3FLFContinuationSchedule
         inputs = {"clip": self.clip, "vae": self.vae, "width": 96, "height": 64,

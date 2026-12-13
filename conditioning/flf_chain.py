@@ -9,6 +9,57 @@ def flf_image_inputs(count):
         io.Image.Input("image"), names=[f"image_{i}" for i in range(1, count + 1)], min=count))
 
 
+def _workflow_graphs(workflow):
+    if not isinstance(workflow, dict):
+        return []
+    graphs = [workflow]
+    subgraphs = (workflow.get("definitions") or {}).get("subgraphs") or []
+    for sg in subgraphs:
+        if isinstance(sg, dict):
+            graphs.append(sg)
+    return graphs
+
+
+def _bypassed_gemini_prompt_slots(hidden):
+    """Return FLF prompt input names wired to a bypassed/muted H3ExperimentsGeminiFLFBatch."""
+    if not hidden:
+        return set()
+    extra = getattr(hidden, "extra_pnginfo", None)
+    workflow = extra.get("workflow") if isinstance(extra, dict) else None
+    unique_id = getattr(hidden, "unique_id", None)
+    if not isinstance(workflow, dict) or unique_id is None:
+        return set()
+    target_id = str(unique_id).split(":")[-1]
+    for graph in _workflow_graphs(workflow):
+        nodes = {str(n.get("id")): n for n in (graph.get("nodes") or []) if isinstance(n, dict)}
+        node = nodes.get(target_id)
+        if not node or node.get("type") != "H3ExperimentsFLFContinuationSchedule":
+            continue
+        link_origin = {}
+        for link in graph.get("links") or []:
+            if isinstance(link, dict):
+                lid, orig = link.get("id"), link.get("origin_id")
+            elif isinstance(link, (list, tuple)) and len(link) >= 2:
+                lid, orig = link[0], link[1]
+            else:
+                continue
+            if lid is not None and orig is not None:
+                link_origin[lid] = str(orig)
+        ignored = set()
+        for inp in node.get("inputs") or []:
+            name = inp.get("name") if isinstance(inp, dict) else None
+            lid = inp.get("link") if isinstance(inp, dict) else None
+            if not name or lid is None:
+                continue
+            if name != "loop_prompt" and not name.startswith("image_count.prompt_"):
+                continue
+            src = nodes.get(link_origin.get(lid))
+            if src and src.get("type") == "H3ExperimentsGeminiFLFBatch" and src.get("mode", 0) in (2, 4):
+                ignored.add(name)
+        return ignored
+    return set()
+
+
 class H3FLFContinuationSchedule(io.ComfyNode):
     @classmethod
     def define_schema(cls):
@@ -56,6 +107,7 @@ class H3FLFContinuationSchedule(io.ComfyNode):
             ],
             outputs=[io.Conditioning.Output(display_name="positive"), io.Latent.Output(),
                      io.Int.Output(display_name="cycles", tooltip="Image count minus one, or image count with loop all. Connect to the continuation sampler.")],
+            hidden=[io.Hidden.unique_id, io.Hidden.extra_pnginfo],
         )
 
     @classmethod
@@ -72,10 +124,18 @@ class H3FLFContinuationSchedule(io.ComfyNode):
             anchors.append(vae.encode(image))
         trigger_prefix = trigger_word.lstrip() if (trigger_word and trigger_word.strip()) else ""
         audio_suffix = shared_audio_prompt.strip() if shared_audio_prompt else ""
+        ignored_slots = _bypassed_gemini_prompt_slots(getattr(cls, "hidden", None))
         entries = []
         for index in range(count if loop_all else count - 1):
             following = (index + 1) % count
-            prompt = shared_prompt_text if shared_prompt else (loop_prompt if following == 0 else image_count.get(f"prompt_{index + 1}", ""))
+            if shared_prompt:
+                prompt = shared_prompt_text
+            else:
+                slot_name = "loop_prompt" if following == 0 else f"image_count.prompt_{index + 1}"
+                if slot_name in ignored_slots:
+                    prompt = ""
+                else:
+                    prompt = loop_prompt if following == 0 else image_count.get(f"prompt_{index + 1}", "")
             if trigger_prefix:
                 base = prompt.strip() if prompt else ""
                 if base:

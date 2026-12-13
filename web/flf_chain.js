@@ -68,6 +68,13 @@ function rebuildSections(node) {
                 };
                 prompt.h3FLFCallback = true;
             }
+            if (!prompt.h3FLFSerialize) {
+                prompt.serializeValue = () => {
+                    const slot = node.inputs?.find(input => input.name === prompt.name);
+                    return slot?.link != null ? "" : prompt.value;
+                };
+                prompt.h3FLFSerialize = true;
+            }
             prompt.hidden = useShared || (index === count && !useLoop);
             prompt.computeLayoutSize = () => ({ minHeight: 140, maxHeight: 200 });
         }
