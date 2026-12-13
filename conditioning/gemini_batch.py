@@ -1,13 +1,28 @@
 """One Gemini motion description per consecutive FLF image pair."""
 
-import comfy.model_management
-import comfy.utils
+from dataclasses import dataclass
+from decimal import Decimal
+
 from comfy_api.latest import io
+from comfy_execution.graph_utils import GraphBuilder
+from comfy_execution.utils import get_executing_context
 
 from .flf_chain import flf_image_inputs
 
 
 MAX_IMAGES = 100
+PairResult = io.Custom("H3_GEMINI_FLF_PAIR")
+
+
+@dataclass(frozen=True)
+class _PairResult:
+    text: str
+    prompt_id: str
+    credits: float | None
+
+
+def _prompt_outputs():
+    return [io.String.Output(f"prompt_{i}") for i in range(1, MAX_IMAGES + 1)]
 
 
 def _check_schedule(hidden, count, loop_all):
@@ -44,7 +59,8 @@ class H3GeminiFLFBatch(io.ComfyNode):
             display_name="H3 Google Gemini FLF Batch",
             category="MiniMax H3 Experiments/continuation",
             description="Drop cycles from H3 FLF Continuation Schedule to wire the images and motion prompts. "
-                        "Uses Comfy credits for one Gemini request per adjacent pair, plus last to first with loop all.",
+                        "ComfyUI caches each pair separately. Each uncached pair uses Comfy credits, "
+                        "including the last-to-first pair with loop all.",
             inputs=[
                 io.DynamicCombo.Input("model", options=models),
                 io.Int.Input("max_output_tokens", default=32768, min=16, max=65536,
@@ -63,42 +79,120 @@ class H3GeminiFLFBatch(io.ComfyNode):
                                 tooltip="One instruction for all image pairs. Connect PromptHelper or type it here."),
             ],
             # Comfy needs stable output indices for API validation. The browser shows only active pairs.
-            outputs=[io.String.Output(f"prompt_{i}") for i in range(1, MAX_IMAGES + 1)],
-            hidden=[io.Hidden.unique_id, io.Hidden.prompt],
+            outputs=_prompt_outputs(),
+            hidden=[io.Hidden.unique_id, io.Hidden.prompt, io.Hidden.dynprompt],
+            enable_expand=True,
             is_api_node=True,
             price_badge=gemini.GEMINI_TEXT_PRICE_BADGE,
         )
 
     @classmethod
-    async def execute(cls, model, max_output_tokens, seed, image_count, shared_prompt):
-        from comfy_api_nodes import nodes_gemini as gemini
-
+    def execute(cls, model, max_output_tokens, seed, image_count, shared_prompt):
         count = int(image_count["image_count"])
         loop_all = image_count["loop_all"]
         _check_schedule(cls.hidden, count, loop_all)
         if not shared_prompt.strip():
             raise ValueError("Enter a shared prompt or connect PromptHelper before running Gemini.")
+        # Use the original edges so each child has only its own two ancestors.
+        # Passing resolved tensors here would make ComfyUI's cache keys unstable.
+        graph = GraphBuilder()
+        inputs = cls.hidden.dynprompt.get_node(cls.hidden.unique_id)["inputs"]
         images = []
         for index in range(1, count + 1):
             image = image_count["images"].get(f"image_{index}")
             if image is None or not len(image):
                 raise ValueError(f"Connect image {index} before running Gemini.")
-            images.append(image[:1])  # Match the schedule's first-frame treatment of image batches.
+            link = inputs[f"image_count.images.image_{index}"]
+            if len(image) > 1:
+                # FLF uses just the first frame of a batched IMAGE input.
+                link = graph.node("ImageFromBatch", id=f"still_{index}",
+                                  image=link, batch_index=0, length=1).out(0)
+            images.append(link)
 
         cycles = count if loop_all else count - 1
-        progress = comfy.utils.ProgressBar(cycles)
-        prompts = []
+        # Only the summary is run-specific. Keep the run ID out of every pair's cache key.
+        results = graph.node("H3ExperimentsGeminiFLFResults", id="results", image_count=count,
+                             run_id=get_executing_context().prompt_id)
         for index in range(cycles):
-            comfy.model_management.throw_exception_if_processing_interrupted()
             following = (index + 1) % count
-            text = await gemini._run_gemini_text(
-                cls, prompt=shared_prompt, model_id=gemini.GEMINI_TEXT_MODELS[model["model"]],
-                images=[images[index], images[following]], audios=[], videos=[], files=None,
-                thinking_level=model["thinking_level"], max_output_tokens=max_output_tokens,
-                temperature=None, top_p=None, seed=seed, system_prompt="",
-            )
-            if not text.strip() or text == "Empty response from Gemini model...":
+            pair = graph.node("H3ExperimentsGeminiFLFPair", id=f"pair_{index + 1}_{following + 1}", **{
+                "model": model["model"],
+                "model.prompt": shared_prompt,
+                "model.images.image_1": images[index],
+                "model.images.image_2": images[following],
+                "model.thinking_level": model["thinking_level"],
+                "model.max_output_tokens": max_output_tokens,
+                "model.seed": seed,
+                "model.system_prompt": "",
+            })
+            results.set_input(f"prompts.pair_{index + 1}", pair.out(0))
+        return io.NodeOutput(*(results.out(i) for i in range(cycles)),
+                             *([""] * (MAX_IMAGES - cycles)), expand=graph.finalize())
+
+
+class H3GeminiFLFPair(io.ComfyNode):
+    """Attach the native Partner Node's per-execution credit receipt to its text."""
+
+    @classmethod
+    def define_schema(cls):
+        from comfy_api_nodes.nodes_gemini import GeminiNodeV3
+
+        schema = GeminiNodeV3.define_schema()
+        schema.node_id = "H3ExperimentsGeminiFLFPair"
+        schema.display_name = "H3 Gemini FLF Pair (Internal)"
+        schema.category = "MiniMax H3 Experiments/internal"
+        schema.is_dev_only = True
+        schema.outputs = [PairResult.Output()]
+        return schema
+
+    @classmethod
+    async def execute(cls, model):
+        from comfy_api_nodes.nodes_gemini import GeminiNodeV3
+        from comfy_api_nodes.util import client
+
+        # Comfy keys auth and X-Comfy-Credits-Used by the current V3 class clone.
+        result = await GeminiNodeV3.execute.__func__(cls, model)
+        read_credits = getattr(client, "_get_remembered_credits_used", None)
+        credits = read_credits(cls) if read_credits else None
+        return io.NodeOutput(_PairResult(result.result[0], get_executing_context().prompt_id, credits))
+
+
+class H3GeminiFLFResults(io.ComfyNode):
+    """Request one lazy link at a time so a failure stops later paid requests."""
+
+    @classmethod
+    def define_schema(cls):
+        return io.Schema(
+            node_id="H3ExperimentsGeminiFLFResults",
+            is_dev_only=True,
+            category="MiniMax H3 Experiments/internal",
+            inputs=[
+                io.Int.Input("image_count", min=2, max=MAX_IMAGES),
+                io.String.Input("run_id"),
+                io.Autogrow.Input("prompts", template=io.Autogrow.TemplateNames(
+                    PairResult.Input("prompt", lazy=True),
+                    names=[f"pair_{i}" for i in range(1, MAX_IMAGES + 1)], min=1)),
+            ],
+            outputs=_prompt_outputs(),
+        )
+
+    @classmethod
+    def check_lazy_status(cls, image_count, run_id, prompts):
+        for index in range(len(prompts)):
+            pair, key = prompts[f"pair_{index + 1}"]
+            if pair is None:
+                return [key]
+            if not pair.text.strip() or pair.text == "Empty response from Gemini model...":
+                following = (index + 1) % image_count
                 raise ValueError(f"Gemini returned no motion prompt for image {index + 1} to {following + 1}.")
-            prompts.append(text)
-            progress.update(1)
-        return io.NodeOutput(*prompts, *([""] * (MAX_IMAGES - cycles)))
+        return []
+
+    @classmethod
+    def execute(cls, image_count, run_id, prompts):
+        pairs = [prompts[f"pair_{i + 1}"] for i in range(len(prompts))]
+        charges = [pair.credits for pair in pairs if pair.prompt_id == run_id]
+        total = None if None in charges else sum(Decimal(str(charge)) for charge in charges)
+        status = {"cached": len(pairs) - len(charges), "generated": len(charges),
+                  "credits": None if total is None else f"{total:.2f}"}
+        return io.NodeOutput(*(pair.text for pair in pairs), *([""] * (MAX_IMAGES - len(pairs))),
+                             ui={"h3_gemini_status": [status]})

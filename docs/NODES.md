@@ -451,15 +451,25 @@ to **Shared prompt** or type one instruction for all transitions. Drag the
 **cycles** output of **H3 FLF Continuation Schedule** to **Drop FLF cycles here**.
 This copies the image connections, switches off the schedule's shared motion
 prompt and wires the individual text outputs into the schedule. The header
-shows the linked schedule and request count. Keep **cycles** connected to the
+shows the linked schedule and pair count. Keep **cycles** connected to the
 sampler as usual. There is no reverse wire to create a dependency cycle.
 
-Adjust the image count and **loop all** on the schedule. Eight images use seven
-Gemini requests, or eight with the closing 8 to 1 transition. Each request
-uses Comfy credits and the same model, thinking level, token limit and seed.
-A change that reruns the batch can bill every pair again. Standalone use has
-manual image count and loop controls. The default is Gemini 3.8 Flash, LOW,
+Adjust the image count and **loop all** on the schedule. Standalone use has
+manual image count and loop controls. Defaults are Gemini 3.8 Flash, LOW,
 32,768 tokens per request and fixed seed 1255905778.
+
+ComfyUI caches each Gemini pair independently. With eight images and looping
+enabled, the first run makes eight requests. Replacing only image 8 reuses the
+first six prompts and requests 7 to 8 and 8 to 1. With looping off, only 7 to 8
+needs a new request. Changing the shared prompt, model, thinking level, token
+limit or seed affects every pair. Each cache miss uses Comfy credits. Cache
+eviction, disabling caching or restarting ComfyUI can require fresh requests.
+The pack adds no prompt database or files.
+
+After a batch completes, its footer shows the current run's totals, for
+example **6 cached · 2 generated · 7.69 credits**. A fully cached run costs
+0.00 credits. If ComfyUI omits a charge for any new request, the footer
+shows **credits unavailable**. The status stays out of saved workflows.
 
 ## H3 FLF Continuation Schedule (Beta)
 

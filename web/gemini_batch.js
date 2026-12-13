@@ -1,10 +1,22 @@
 import { app } from "../../scripts/app.js";
+import { api } from "../../scripts/api.js";
 
 const BATCH = "H3ExperimentsGeminiFLFBatch";
 const FLF = "H3ExperimentsFLFContinuationSchedule";
 const imageName = i => `image_count.images.image_${i}`;
 const promptName = i => `image_count.prompt_${i}`;
 const widget = (node, name) => node.widgets.find(w => w.name === name);
+
+function batchById(id) {
+    if (id == null) return;
+    const node = app.graph?.getNodeById(id);
+    if (node?.comfyClass === BATCH) return node;
+}
+
+function showStatus(batch, status) {
+    batch.h3GeminiStatus = status;
+    batch.setDirtyCanvas(true, false);
+}
 
 function source(node, name) {
     const slot = node.findInputSlot(name);
@@ -37,7 +49,7 @@ function layoutPairs(batch) {
     const rows = {
         type: "h3_gemini_pairs", name: "h3_gemini_pairs",
         serialize: false, options: { serialize: false },
-        computeSize: () => [0, rowHeight * count() + 12],
+        computeSize: () => [0, rowHeight * count() + 38],
         draw(ctx, node, width, y) {
             ctx.save();
             if (source(node, "shared_prompt")) {
@@ -46,13 +58,17 @@ function layoutPairs(batch) {
                 ctx.fillText("Shared prompt", 22, prompt.y + 15);
             }
             ctx.strokeStyle = "#ffffff26";
-            for (let i = 0; i < count(); i++) {
+            for (let i = 0; i <= count(); i++) {
                 const top = y + 6 + i * rowHeight;
                 ctx.beginPath();
                 ctx.moveTo(12, top);
                 ctx.lineTo(width - 12, top);
                 ctx.stroke();
             }
+            ctx.fillStyle = node.h3GeminiStatus ? "#f1e7d4" : "#aaa";
+            ctx.font = "13px sans-serif";
+            ctx.textAlign = "center";
+            ctx.fillText(node.h3GeminiStatus || "Waiting for results", width / 2, y + rowHeight * count() + 26, width - 24);
             ctx.restore();
         },
     };
@@ -118,7 +134,7 @@ function refresh(batch, schedule = linkedSchedule(batch)) {
     const gesture = batch.inputs.find(slot => slot.name === "cycles");
     const cycles = count - 1 + Number(loop);
     gesture.label = schedule
-        ? `FLF #${schedule.id} · ${count} images · ${cycles} request${cycles === 1 ? "" : "s"}${loop ? " · loop" : ""}`
+        ? `FLF #${schedule.id} · ${count} images · ${cycles} pair${cycles === 1 ? "" : "s"}${loop ? " · loop" : ""}`
         : "Drop FLF cycles here";
     resize(batch, count, loop);
     if (!schedule) return;
@@ -225,6 +241,27 @@ function watchSchedule(schedule) {
 
 app.registerExtension({
     name: "H3Experiments.GeminiFLFBatch",
+    setup() {
+        api.addEventListener("executing", ({ detail }) => {
+            const batch = batchById(detail);
+            if (batch) showStatus(batch, null);
+        });
+        api.addEventListener("executed", ({ detail }) => {
+            const status = detail.output?.h3_gemini_status?.[0];
+            if (!status) return;
+            const batch = batchById(detail.display_node);
+            if (!batch) return;
+            const cost = status.credits == null ? "credits unavailable" : `${status.credits} credits`;
+            showStatus(batch, `${status.cached} cached · ${status.generated} generated · ${cost}`);
+        });
+        // A full cache hit skips expansion, including the internal results node.
+        api.addEventListener("execution_cached", ({ detail }) => {
+            for (const id of detail.nodes) {
+                const batch = batchById(id);
+                if (batch) showStatus(batch, `${batch.outputs.length} cached · 0 generated · 0.00 credits`);
+            }
+        });
+    },
     nodeCreated(node) {
         if (node.comfyClass === BATCH) setupBatch(node);
         if (node.comfyClass === FLF) watchSchedule(node);
