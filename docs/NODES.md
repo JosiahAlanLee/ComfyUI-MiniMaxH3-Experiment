@@ -170,9 +170,13 @@ downstream patches/guider**.
 
 - **Inputs:** `model`, `lora_name` (relative filename inside ComfyUI's `loras`
   directory; arbitrary or traversal paths are rejected), `strength` (global
-  multiplier), and `recipe_json` (JSON object with required integer `version: 1`,
+  multiplier), `recipe_json` (JSON object with required integer `version: 1`,
   optional `default_multiplier` defaulting to `1.0`, and optional `overrides`
-  mapping exact canonical module keys to finite numbers).
+  mapping exact canonical module keys to finite numbers), plus optional
+  `bypass` (`False` default; enables BF16 float-bypass patching without
+  dequantizing/requantizing `INT8`/`NVFP4` weights and stacks cleanly with
+  `H3 Bypass LoRA Loader`) and `start_sigma` / `end_sigma` (`1.0` / `0.0`
+  defaults; per-LoRA sigma gating when `bypass=True`).
 - **Outputs:** modified `MODEL` (slot 0, drop-in replacement for a model-only
   LoRA loader) and `audit` (compact JSON string listing counts, ranks, alpha
   presence, every loaded module with effective strength, omitted zero modules,

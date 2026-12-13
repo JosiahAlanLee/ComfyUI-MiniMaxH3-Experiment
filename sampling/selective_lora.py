@@ -1,7 +1,6 @@
 import json
 import math
 import os
-import re
 
 import comfy.lora
 import comfy.lora_convert
@@ -10,6 +9,11 @@ from comfy.ldm.minimax.model import MiniMaxH3Model
 from comfy.weight_adapter.lora import LoRAAdapter
 from comfy_api.latest import io
 import folder_paths
+
+if __package__:
+    from .bypass_lora import apply_bypass_lora, is_full_sigma_range, resolve_lora_path, validate_sigma_window
+else:
+    from bypass_lora import apply_bypass_lora, is_full_sigma_range, resolve_lora_path, validate_sigma_window
 
 
 NODE_ID = "H3ExperimentsSelectiveLoRA"
@@ -55,24 +59,6 @@ def _finite_number(value, label):
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
         raise ValueError(f"{label} must be a finite number, got {value!r}.")
     return float(value)
-
-
-def resolve_lora_path(lora_name):
-    if not isinstance(lora_name, str) or not lora_name or lora_name.strip() != lora_name or "\x00" in lora_name:
-        raise ValueError(f"Invalid LoRA filename {lora_name!r}. Select a relative filename from ComfyUI's loras directory.")
-    if os.path.isabs(lora_name) or os.path.splitdrive(lora_name)[0] or lora_name.startswith(("/", "\\")):
-        raise ValueError(f"Arbitrary or absolute LoRA paths are not allowed: {lora_name!r}.")
-    parts = re.split(r"[/\\]", lora_name)
-    if any(part in ("", ".", "..") for part in parts):
-        raise ValueError(f"LoRA filename must not contain path traversal or empty segments: {lora_name!r}.")
-    full_path = folder_paths.get_full_path_or_raise("loras", lora_name)
-    allowed_dirs = folder_paths.get_folder_paths("loras")
-    if not any(folder_paths.is_within_directory(base_dir, full_path) for base_dir in allowed_dirs):
-        raise ValueError(f"Resolved LoRA path escapes configured loras directories: {lora_name!r}.")
-    allowed_exts = folder_paths.folder_names_and_paths.get("loras", ((), set()))[1]
-    if allowed_exts and os.path.splitext(full_path)[1].lower() not in allowed_exts:
-        raise ValueError(f"Unsupported LoRA file extension for {lora_name!r}.")
-    return full_path
 
 
 def parse_recipe(recipe):
@@ -199,7 +185,25 @@ def load_selective_adapter(model, lora_name):
     return load_adapters_from_state(state, key_map, canonical_keys, lora_name)
 
 
-def apply_selective_lora(model, adapters, recipe, strength=1.0, *, lora_name="<in-memory>"):
+def apply_selective_lora(
+    model,
+    adapters,
+    recipe,
+    strength=1.0,
+    *,
+    lora_name="<in-memory>",
+    bypass=False,
+    start_sigma=1.0,
+    end_sigma=0.0,
+    source_id=None,
+):
+    if not isinstance(bypass, bool):
+        raise ValueError(f"bypass must be a boolean, got {bypass!r}.")
+    start_sigma, end_sigma = validate_sigma_window(start_sigma, end_sigma)
+    if not bypass and not is_full_sigma_range(start_sigma, end_sigma):
+        raise ValueError(
+            f"Sigma gating (start_sigma={start_sigma}, end_sigma={end_sigma}) requires bypass=True on H3 Selective LoRA."
+        )
     model_keys = model_canonical_keys(model.get_model_object("diffusion_model"))
     if not adapters:
         raise ValueError(f"No compatible MiniMax H3 LoRA weights supplied for {lora_name!r}.")
@@ -226,11 +230,23 @@ def apply_selective_lora(model, adapters, recipe, strength=1.0, *, lora_name="<i
         loaded[key] = eff
         groups.setdefault(eff, {})[f"{key}.weight"] = adapters[key]
 
-    for eff, group in groups.items():
-        added = set(patched.add_patches(group, eff))
-        missing = sorted(set(group) - added)
-        if missing:
-            raise ValueError(f"Model is missing expected H3 weight key(s): {missing[:5]}.")
+    if bypass:
+        base_source_id = source_id or lora_name
+        for eff in sorted(groups):
+            patched = apply_bypass_lora(
+                patched,
+                groups[eff],
+                eff,
+                f"{base_source_id}:eff={eff!r}",
+                start_sigma=start_sigma,
+                end_sigma=end_sigma,
+            )
+    else:
+        for eff, group in groups.items():
+            added = set(patched.add_patches(group, eff))
+            missing = sorted(set(group) - added)
+            if missing:
+                raise ValueError(f"Model is missing expected H3 weight key(s): {missing[:5]}.")
 
     ranks = sorted({int(adapters[key].weights[1].shape[0]) for key in present_keys})
     alpha_present = sum(1 for key in present_keys if adapters[key].weights[2] is not None)
@@ -239,6 +255,9 @@ def apply_selective_lora(model, adapters, recipe, strength=1.0, *, lora_name="<i
         "node": NODE_ID,
         "lora_name": lora_name,
         "strength": global_strength,
+        "bypass": bypass,
+        "start_sigma": start_sigma,
+        "end_sigma": end_sigma,
         "recipe": {
             "version": parsed["version"],
             "default_multiplier": parsed["default_multiplier"],
@@ -271,7 +290,7 @@ class H3SelectiveLoRA(io.ComfyNode):
             node_id=NODE_ID,
             display_name="H3 Selective LoRA (Beta)",
             category="MiniMax H3 Experiments/sampling",
-            description="Apply a MiniMax H3 LoRA with exact per-module multipliers from a JSON recipe across all 50 main blocks and 2 separate token-refiner blocks. Preserves native alpha-absent scaling and incoming model patches.",
+            description="Apply a MiniMax H3 LoRA with exact per-module multipliers from a JSON recipe across all 50 main blocks and 2 separate token-refiner blocks. Preserves native alpha-absent scaling, supports optional float-bypass mode for quantized weights, and supports sigma gating when bypass is enabled.",
             inputs=[
                 io.Model.Input("model", tooltip="Incoming MiniMax H3 diffusion model (keep any upstream speed LoRA connected before this node)."),
                 io.Combo.Input("lora_name", options=names, tooltip="LoRA filename inside ComfyUI's configured loras directory."),
@@ -279,6 +298,12 @@ class H3SelectiveLoRA(io.ComfyNode):
                     tooltip="Global multiplier applied on top of each module's recipe multiplier."),
                 io.String.Input("recipe_json", default=DEFAULT_RECIPE_JSON, multiline=True, dynamic_prompts=False,
                     tooltip="JSON object: {\"version\": 1, \"default_multiplier\": 1.0, \"overrides\": {\"diffusion_model.blocks.0.attn.qkv_proj\": 0.5}}. Exact canonical keys only; 0 omits only that LoRA update."),
+                io.Boolean.Input("bypass", default=False, optional=True,
+                    tooltip="Apply in float bypass mode without dequantizing or requantizing quantized (INT8/NVFP4) base weights. Stacks safely with H3 Bypass LoRA Loader and is required for sigma gating."),
+                io.Float.Input("start_sigma", default=1.0, min=0.0, max=1.0, step=0.01, optional=True,
+                    tooltip="Highest sigma (1.0 = pure noise start) where this LoRA is active. Requires bypass=True when narrowed below 1.0."),
+                io.Float.Input("end_sigma", default=0.0, min=0.0, max=1.0, step=0.01, optional=True,
+                    tooltip="Lowest sigma (0.0 = final clean step) where this LoRA stays active. Requires bypass=True when raised above 0.0."),
             ],
             outputs=[
                 io.Model.Output(),
@@ -287,9 +312,31 @@ class H3SelectiveLoRA(io.ComfyNode):
         )
 
     @classmethod
-    def execute(cls, model, lora_name, strength=1.0, recipe_json=DEFAULT_RECIPE_JSON):
+    def execute(
+        cls,
+        model,
+        lora_name,
+        strength=1.0,
+        recipe_json=DEFAULT_RECIPE_JSON,
+        bypass=False,
+        start_sigma=1.0,
+        end_sigma=0.0,
+    ):
         parsed = parse_recipe(recipe_json)
         _finite_number(strength, "strength")
+        lora_path = resolve_lora_path(lora_name)
+        st = os.stat(lora_path)
+        source_id = f"{lora_path}:{st.st_size}:{st.st_mtime_ns}"
         adapters = load_selective_adapter(model, lora_name)
-        patched, audit = apply_selective_lora(model, adapters, parsed, strength, lora_name=lora_name)
+        patched, audit = apply_selective_lora(
+            model,
+            adapters,
+            parsed,
+            strength,
+            lora_name=lora_name,
+            bypass=bypass,
+            start_sigma=start_sigma,
+            end_sigma=end_sigma,
+            source_id=source_id,
+        )
         return io.NodeOutput(patched, audit)

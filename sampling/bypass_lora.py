@@ -3,6 +3,7 @@ import copy
 import hashlib
 import math
 import os
+import re
 
 import torch
 
@@ -18,8 +19,6 @@ from comfy.weight_adapter.bypass import BypassForwardHook, BypassInjectionManage
 from comfy.weight_adapter.lora import LoRAAdapter
 from comfy_api.latest import io
 import folder_paths
-
-from .selective_lora import resolve_lora_path
 
 
 NODE_ID = "H3ExperimentsBypassLoRA"
@@ -121,12 +120,30 @@ def _extract_sigma(transformer_options, timestep):
     return None
 
 
-def _is_full_sigma_range(start_sigma, end_sigma):
+def resolve_lora_path(lora_name):
+    if not isinstance(lora_name, str) or not lora_name or lora_name.strip() != lora_name or "\x00" in lora_name:
+        raise ValueError(f"Invalid LoRA filename {lora_name!r}. Select a relative filename from ComfyUI's loras directory.")
+    if os.path.isabs(lora_name) or os.path.splitdrive(lora_name)[0] or lora_name.startswith(("/", "\\")):
+        raise ValueError(f"Arbitrary or absolute LoRA paths are not allowed: {lora_name!r}.")
+    parts = re.split(r"[/\\]", lora_name)
+    if any(part in ("", ".", "..") for part in parts):
+        raise ValueError(f"LoRA filename must not contain path traversal or empty segments: {lora_name!r}.")
+    full_path = folder_paths.get_full_path_or_raise("loras", lora_name)
+    allowed_dirs = folder_paths.get_folder_paths("loras")
+    if not any(folder_paths.is_within_directory(base_dir, full_path) for base_dir in allowed_dirs):
+        raise ValueError(f"Resolved LoRA path escapes configured loras directories: {lora_name!r}.")
+    allowed_exts = folder_paths.folder_names_and_paths.get("loras", ((), set()))[1]
+    if allowed_exts and os.path.splitext(full_path)[1].lower() not in allowed_exts:
+        raise ValueError(f"Unsupported LoRA file extension for {lora_name!r}.")
+    return full_path
+
+
+def is_full_sigma_range(start_sigma, end_sigma):
     return start_sigma >= 1.0 and end_sigma <= 0.0
 
 
 def _sigma_in_window(sigma, start_sigma, end_sigma):
-    if sigma is None or _is_full_sigma_range(start_sigma, end_sigma):
+    if sigma is None or is_full_sigma_range(start_sigma, end_sigma):
         return True
     return (end_sigma - _SIGMA_EPS) <= sigma <= (start_sigma + _SIGMA_EPS)
 
@@ -278,7 +295,7 @@ def _validate_strength(strength_model):
     return float(strength_model)
 
 
-def _validate_sigma_window(start_sigma, end_sigma):
+def validate_sigma_window(start_sigma, end_sigma):
     start_sigma = 1.0 if start_sigma is None else start_sigma
     end_sigma = 0.0 if end_sigma is None else end_sigma
     for name, val in (("start_sigma", start_sigma), ("end_sigma", end_sigma)):
@@ -301,7 +318,7 @@ def _module_key(weight_key):
 
 def apply_bypass_lora(model, loaded_patches, strength_model, source_id, start_sigma=1.0, end_sigma=0.0):
     strength_model = _validate_strength(strength_model)
-    start_sigma, end_sigma = _validate_sigma_window(start_sigma, end_sigma)
+    start_sigma, end_sigma = validate_sigma_window(start_sigma, end_sigma)
     if strength_model == 0.0:
         return model
 
@@ -318,7 +335,7 @@ def apply_bypass_lora(model, loaded_patches, strength_model, source_id, start_si
     if not bypass_adapters and not regular_patches:
         raise ValueError(f"No compatible LoRA weights found in {source_id}.")
 
-    if regular_patches and not _is_full_sigma_range(start_sigma, end_sigma):
+    if regular_patches and not is_full_sigma_range(start_sigma, end_sigma):
         raise ValueError(
             f"Sigma gating (start_sigma={start_sigma}, end_sigma={end_sigma}) is not supported for "
             f"non-adapter regular patches in {source_id}."
@@ -344,7 +361,7 @@ def apply_bypass_lora(model, loaded_patches, strength_model, source_id, start_si
     patched.attachments[PATCH_KEY] = new_stack
     _clear_prior_bypass_keys(patched)
 
-    has_sigma_gate = any(not _is_full_sigma_range(s_hi, s_lo) for _, _, s_hi, s_lo, _ in new_stack)
+    has_sigma_gate = any(not is_full_sigma_range(s_hi, s_lo) for _, _, s_hi, s_lo, _ in new_stack)
     sigma_gate = _SigmaGate() if has_sigma_gate else None
 
     grouped = {}
@@ -394,7 +411,7 @@ def apply_bypass_lora(model, loaded_patches, strength_model, source_id, start_si
 
 def load_bypass_lora(model, lora_name, strength_model, start_sigma=1.0, end_sigma=0.0):
     strength_model = _validate_strength(strength_model)
-    start_sigma, end_sigma = _validate_sigma_window(start_sigma, end_sigma)
+    start_sigma, end_sigma = validate_sigma_window(start_sigma, end_sigma)
     if strength_model == 0.0:
         return model
     path = resolve_lora_path(lora_name)

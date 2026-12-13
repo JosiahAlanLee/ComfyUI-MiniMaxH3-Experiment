@@ -24,6 +24,7 @@ from comfy.model_patcher import ModelPatcher
 from comfy.weight_adapter.lora import LoRAAdapter
 import folder_paths
 
+from h3_guider_test.sampling import bypass_lora as bl
 from h3_guider_test.sampling import selective_lora as sl
 from h3_guider_test.sampling import selective_lora_export as sle
 
@@ -162,9 +163,16 @@ class SelectiveLoRATests(unittest.TestCase):
         )
         schema = sl.H3SelectiveLoRA.define_schema()
         self.assertEqual(schema.node_id, "H3ExperimentsSelectiveLoRA")
-        self.assertEqual([inp.id for inp in schema.inputs], ["model", "lora_name", "strength", "recipe_json"])
+        self.assertEqual(
+            [inp.id for inp in schema.inputs],
+            ["model", "lora_name", "strength", "recipe_json", "bypass", "start_sigma", "end_sigma"],
+        )
         v1 = schema.get_v1_info(sl.H3SelectiveLoRA)
         self.assertEqual(v1.input_order["required"], ["model", "lora_name", "strength", "recipe_json"])
+        self.assertEqual(v1.input_order["optional"], ["bypass", "start_sigma", "end_sigma"])
+        self.assertFalse(v1.input["optional"]["bypass"][1]["default"])
+        self.assertEqual(v1.input["optional"]["start_sigma"][1]["default"], 1.0)
+        self.assertEqual(v1.input["optional"]["end_sigma"][1]["default"], 0.0)
         self.assertTrue(v1.input["required"]["recipe_json"][1]["multiline"])
         self.assertFalse(v1.input["required"]["recipe_json"][1]["dynamicPrompts"])
         self.assertFalse(schema.inputs[3].dynamic_prompts)
@@ -797,6 +805,165 @@ class SelectiveLoRATests(unittest.TestCase):
         wrong_path = write_lora_file(self.tmp / "wrong_shape.safetensors", wrong_sd)
         with self.assertRaisesRegex(ValueError, "Incompatible shapes"):
             sle.compose_loras([lora1_path, wrong_path], self.tmp / "bad_comp.safetensors")
+
+    def test_bypass_mode_matches_static_export_and_stacks_with_sigma_gating(self):
+        base = tiny_h3_model(num_layers=4, token_refiner_num_layers=2, seed=1101)
+        patcher = ModelPatcher(base, torch.device("cpu"), torch.device("cpu"))
+
+        # Create 3 synthetic LoRAs: Turbo (full), Motion (attn only), Refiner (full -> sliced via recipe to late MLP).
+        turbo_sd = make_lora_state_dict(base, rank=2, alpha=2.0, seed=1102, scale=0.05)
+        attn_keys = [k for k in sl.model_canonical_keys(base.diffusion_model) if ".attn." in k]
+        motion_sd = make_lora_state_dict(base, rank=2, alpha=None, seed=1103, scale=0.05, subset=attn_keys)
+        refiner_sd = make_lora_state_dict(base, rank=4, alpha=4.0, seed=1104, scale=0.2)
+
+        write_lora_file(self.tmp / "turbo.safetensors", turbo_sd)
+        write_lora_file(self.tmp / "motion.safetensors", motion_sd)
+        refiner_path = write_lora_file(self.tmp / "refiner_full.safetensors", refiner_sd)
+
+        late_mlp_recipe = {
+            "version": 1,
+            "default_multiplier": 0.0,
+            "overrides": {
+                "diffusion_model.blocks.2.mlp.fc1": 1.0,
+                "diffusion_model.blocks.2.mlp.fc2": 1.0,
+                "diffusion_model.blocks.3.mlp.fc1": 0.5,
+                "diffusion_model.blocks.3.mlp.fc2": 1.0,
+            },
+        }
+        recipe_str = json.dumps(late_mlp_recipe)
+
+        # 1) Offline static export loaded via H3BypassLoRA MUST match live H3SelectiveLoRA(bypass=True) identically.
+        sliced_path = self.tmp / "refiner_sliced.safetensors"
+        sle.export_selective_lora(
+            refiner_path, sliced_path, recipe=late_mlp_recipe, strength=1.0, num_blocks=4, num_refiner_blocks=2
+        )
+
+        m_merge, audit_merge_s = sl.H3SelectiveLoRA.execute(
+            patcher, "refiner_full.safetensors", strength=0.6, recipe_json=recipe_str, bypass=False
+        )
+        m_bypass, audit_bypass_s = sl.H3SelectiveLoRA.execute(
+            patcher, "refiner_full.safetensors", strength=0.6, recipe_json=recipe_str, bypass=True
+        )
+        m_sliced = bl.H3BypassLoRA.execute(patcher, "refiner_sliced.safetensors", strength_model=0.6).result[0]
+
+        audit_bypass = json.loads(audit_bypass_s)
+        self.assertFalse(json.loads(audit_merge_s)["bypass"])
+        self.assertTrue(audit_bypass["bypass"])
+        self.assertEqual(audit_bypass["start_sigma"], 1.0)
+        self.assertEqual(audit_bypass["end_sigma"], 0.0)
+        self.assertEqual(audit_bypass["summary"]["loaded_modules"], 4)
+        self.assertEqual(len(m_bypass.patches), 0)
+
+        def eval_at_sigma(mp, sigma_val):
+            torch.manual_seed(1111)
+            video = torch.randn(1, 24, 2, 2, 2, dtype=torch.float32)
+            audio = torch.randn(1, 32, 2, 3, dtype=torch.float32)
+            context = torch.randn(1, 3, 8, dtype=torch.float32)
+            timestep = torch.tensor([sigma_val * 1000.0], dtype=torch.float32)
+            orig_w = {n: p.detach().clone() for n, p in mp.model.diffusion_model.named_parameters()}
+            mp.patch_model(device_to=torch.device("cpu"))
+            mp.inject_model()
+            try:
+                to = {"sigmas": torch.tensor([sigma_val], dtype=torch.float32), "wrappers": mp.wrappers}
+                fn = mp.model.diffusion_model
+                wrappers = mp.wrappers.get(bl.WrappersMP.DIFFUSION_MODEL, {})
+                chain = fn
+                for wlist in wrappers.values():
+                    for w in wlist:
+                        prev = chain
+                        chain = lambda x, t, c, transformer_options, _w=w, _p=prev: _w(_p, x, t, c, transformer_options)
+                out_v, out_a = chain([video, audio], timestep, context, transformer_options=to)
+                if len(mp.patches) == 0:
+                    for n, p in mp.model.diffusion_model.named_parameters():
+                        self.assertTrue(torch.equal(p, orig_w[n]))
+                return out_v.clone(), out_a.clone()
+            finally:
+                mp.eject_model()
+                mp.unpatch_model(device_to=torch.device("cpu"))
+
+        v_merge, a_merge = eval_at_sigma(m_merge, 0.5)
+        v_bypass, a_bypass = eval_at_sigma(m_bypass, 0.5)
+        v_sliced, a_sliced = eval_at_sigma(m_sliced, 0.5)
+        torch.testing.assert_close(v_bypass, v_merge, rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(a_bypass, a_merge, rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(v_bypass, v_sliced, rtol=1e-5, atol=1e-5)
+        torch.testing.assert_close(a_bypass, a_sliced, rtol=1e-5, atol=1e-5)
+
+        # 2) Stack Turbo (1.0->0.0) + Motion (1.0->0.60) + Selective Refiner (bypass=True, 0.78->0.0).
+        m_t = bl.H3BypassLoRA.execute(patcher, "turbo.safetensors", 1.0, start_sigma=1.0, end_sigma=0.0).result[0]
+        m_tm = bl.H3BypassLoRA.execute(m_t, "motion.safetensors", 0.78, start_sigma=1.0, end_sigma=0.60).result[0]
+        m_stack, stack_audit_s = sl.H3SelectiveLoRA.execute(
+            m_tm, "refiner_full.safetensors", strength=0.6, recipe_json=recipe_str,
+            bypass=True, start_sigma=0.78, end_sigma=0.0,
+        )
+        stack_audit = json.loads(stack_audit_s)
+        self.assertEqual(stack_audit["start_sigma"], 0.78)
+        self.assertEqual(stack_audit["end_sigma"], 0.0)
+
+        # Reference ungated models for each sigma band:
+        # sigma=0.90 -> Turbo + Motion only (Refiner OFF)
+        # sigma=0.70 -> Turbo + Motion + Refiner (all ON)
+        # sigma=0.50 -> Turbo + Refiner only (Motion OFF)
+        ref_090 = bl.H3BypassLoRA.execute(m_t, "motion.safetensors", 0.78).result[0]
+        ref_070 = bl.H3BypassLoRA.execute(ref_090, "refiner_sliced.safetensors", 0.6).result[0]
+        ref_050 = bl.H3BypassLoRA.execute(m_t, "refiner_sliced.safetensors", 0.6).result[0]
+
+        for sig, ref in ((0.90, ref_090), (0.70, ref_070), (0.50, ref_050)):
+            vs, as_ = eval_at_sigma(m_stack, sig)
+            vr, ar = eval_at_sigma(ref, sig)
+            torch.testing.assert_close(vs, vr, rtol=1e-5, atol=1e-5)
+            torch.testing.assert_close(as_, ar, rtol=1e-5, atol=1e-5)
+
+        # Verify refiner actually changed output at 0.50 compared to Turbo alone.
+        v_t50, _ = eval_at_sigma(m_t, 0.50)
+        v_s50, _ = eval_at_sigma(m_stack, 0.50)
+        self.assertGreater((v_s50 - v_t50).abs().max().item(), 1e-4)
+
+        # 3) All-zero selective bypass preserves upstream bypass stack untouched.
+        m_zero, zero_audit_s = sl.H3SelectiveLoRA.execute(
+            m_t, "refiner_full.safetensors", strength=0.0, recipe_json=recipe_str,
+            bypass=True, start_sigma=0.78, end_sigma=0.0,
+        )
+        self.assertEqual(json.loads(zero_audit_s)["summary"]["loaded_modules"], 0)
+        self.assertTrue(m_zero.clone_has_same_weights(m_t))
+        v_z, a_z = eval_at_sigma(m_zero, 0.50)
+        v_t, a_t = eval_at_sigma(m_t, 0.50)
+        torch.testing.assert_close(v_z, v_t, rtol=0.0, atol=0.0)
+        torch.testing.assert_close(a_z, a_t, rtol=0.0, atol=0.0)
+
+        # 4) clone_has_same_weights tracks recipe, strength, and sigma window changes.
+        m_dup, _ = sl.H3SelectiveLoRA.execute(
+            m_tm, "refiner_full.safetensors", strength=0.6, recipe_json=recipe_str,
+            bypass=True, start_sigma=0.78, end_sigma=0.0,
+        )
+        m_alt_sigma, _ = sl.H3SelectiveLoRA.execute(
+            m_tm, "refiner_full.safetensors", strength=0.6, recipe_json=recipe_str,
+            bypass=True, start_sigma=0.65, end_sigma=0.0,
+        )
+        self.assertTrue(m_stack.clone_has_same_weights(m_dup))
+        self.assertFalse(m_stack.clone_has_same_weights(m_alt_sigma))
+
+        # 5) Strict validation: sigma gating requires bypass=True; inverted/out-of-range sigmas rejected.
+        with self.assertRaisesRegex(ValueError, "requires bypass=True"):
+            sl.H3SelectiveLoRA.execute(
+                patcher, "refiner_full.safetensors", strength=0.6, recipe_json=recipe_str,
+                bypass=False, start_sigma=0.78, end_sigma=0.0,
+            )
+        with self.assertRaisesRegex(ValueError, "requires bypass=True"):
+            sl.H3SelectiveLoRA.execute(
+                patcher, "refiner_full.safetensors", strength=0.6, recipe_json=recipe_str,
+                bypass=False, start_sigma=1.0, end_sigma=0.6,
+            )
+        with self.assertRaisesRegex(ValueError, "start_sigma"):
+            sl.H3SelectiveLoRA.execute(
+                patcher, "refiner_full.safetensors", strength=0.6, recipe_json=recipe_str,
+                bypass=True, start_sigma=0.4, end_sigma=0.8,
+            )
+        with self.assertRaisesRegex(ValueError, "bypass must be a boolean"):
+            sl.H3SelectiveLoRA.execute(
+                patcher, "refiner_full.safetensors", strength=0.6, recipe_json=recipe_str,
+                bypass=1,
+            )
 
     def test_no_persistent_tensor_stores(self):
         base = tiny_h3_model(num_layers=2, token_refiner_num_layers=2, seed=1001)
