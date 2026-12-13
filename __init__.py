@@ -29,6 +29,7 @@ from .conditioning.prompt_schedule import H3ContinuationPromptSchedule
 from .conditioning.continuation_i2v import H3ContinuationI2VSchedule
 from .conditioning.flf_chain import H3FLFContinuationSchedule
 from .conditioning.gemini_batch import H3GeminiFLFBatch, H3GeminiFLFPair, H3GeminiFLFResults
+from .conditioning.prompt_selector import H3PromptSelector
 from .conditioning.flf_motion import H3FLFMotionContinuity
 from .timeline.virtual_head_start import H3VirtualHeadStart
 from .timeline.timeline_offset import H3GeneratedTimelineOffset
@@ -75,6 +76,7 @@ NODE_CLASS_MAPPINGS = {
     "H3ExperimentsGeminiFLFBatch": H3GeminiFLFBatch,
     "H3ExperimentsGeminiFLFPair": H3GeminiFLFPair,
     "H3ExperimentsGeminiFLFResults": H3GeminiFLFResults,
+    "H3ExperimentsPromptSelector": H3PromptSelector,
     "H3ExperimentsFLFMotionContinuity": H3FLFMotionContinuity,
     "H3ExperimentsMaskProfile": H3MaskProfile,
     "H3ExperimentsMaskProfilePreview": H3MaskProfilePreview,
@@ -124,6 +126,7 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "H3ExperimentsGeminiFLFBatch": "H3 Google Gemini FLF Batch",
     "H3ExperimentsGeminiFLFPair": "H3 Gemini FLF Pair (Internal)",
     "H3ExperimentsGeminiFLFResults": "H3 Gemini FLF Results (Internal)",
+    "H3ExperimentsPromptSelector": "Prompt Selector",
     "H3ExperimentsFLFMotionContinuity": "H3 FLF Motion Continuity (Beta)",
     "H3ExperimentsMaskProfile": "H3 Mask Profile",
     "H3ExperimentsMaskProfilePreview": "H3 Mask Profile Preview",

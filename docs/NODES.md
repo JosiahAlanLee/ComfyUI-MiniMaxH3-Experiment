@@ -444,6 +444,13 @@ alignment. Full-model motion/audio seam quality needs a render test; decoding
 the combined sequence may also change pixels near joins despite unchanged latents.
 Restart after active jobs finish to load these separate beta nodes.
 
+## Prompt Selector
+
+Find it under **MiniMax H3 Experiments / continuation** (`H3ExperimentsPromptSelector`).
+Outputs a built-in system prompt string (`FFLF System Prompt` or `Img2Vid System Prompt`)
+that connects directly to **H3 Google Gemini FLF Batch**'s `shared prompt` input or any
+`STRING` prompt input without needing an external prompt-helper pack.
+
 ## H3 Google Gemini FLF Batch
 
 Find it under **MiniMax H3 Experiments / continuation**. Connect PromptHelper

@@ -136,6 +136,10 @@ entry point. Node schemas and their nearby implementation stay together.
   the native Autogrow image sockets beside their transition sections. Shared
   prompt mode uses one text draft for all pair-specific encodings; the frontend
   keeps controls above the sections and hides the unused prompt widgets.
+- [`prompt_selector.py`](../conditioning/prompt_selector.py) +
+  [`prompt_selector_prompts.json`](../conditioning/prompt_selector_prompts.json):
+  portable built-in `STRING` selector (`FFLF System Prompt`, `Img2Vid System Prompt`)
+  for `H3ExperimentsGeminiFLFBatch`'s `shared_prompt` input.
 - [`gemini_batch.py`](../conditioning/gemini_batch.py) expands to one internal
   wrapper around `GeminiNodeV3` per pair. Keep original upstream links and
   stable pair IDs so ComfyUI can reuse each result independently. Each result
