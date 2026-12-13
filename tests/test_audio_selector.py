@@ -52,23 +52,23 @@ class AudioSelectorTests(unittest.TestCase):
         self.assertEqual(sliced["waveform"].shape[-1], round(498 / 24.0 * self.sr))
         self.assertIn("0:30.00 -> 0:50.75", report)
 
-        # Loop: 8 cycles @ 90f window, 22f context -> trimmed loop = 544 frames = 22.6667s
+        # Loop: 8 cycles @ 90f window, 22f context -> closing_window=124 -> raw=600, trimmed=578 frames = 24.0833s
         sliced_loop, l_frames, l_secs, l_ctx, _ = self.node.select(
             self.song, cycles=8, window_frames=90, context_frames=22,
             start_time="1:00.5", end_time="", loop_all=True,
         )
-        self.assertEqual(l_frames, 544)
+        self.assertEqual(l_frames, 578)
         self.assertEqual(l_ctx, 22)
-        self.assertAlmostEqual(l_secs, 544 / 24.0, places=4)
-        self.assertEqual(sliced_loop["waveform"].shape[-1], round(544 / 24.0 * self.sr))
+        self.assertAlmostEqual(l_secs, 578 / 24.0, places=4)
+        self.assertEqual(sliced_loop["waveform"].shape[-1], round(578 / 24.0 * self.sr))
 
-        # Loop @ 73f window, 22f context, 8 cycles -> 408 frames = 17.00s exactly
+        # Loop @ 73f window, 22f context, 8 cycles -> closing_window=107 -> raw=464, trimmed=442 frames = 18.4167s
         _, f73, s73, _, _ = self.node.select(
             self.song, cycles=8, window_frames=73, context_frames=22,
             start_time="0", loop_all=True,
         )
-        self.assertEqual(f73, 408)
-        self.assertAlmostEqual(s73, 17.0, places=4)
+        self.assertEqual(f73, 442)
+        self.assertAlmostEqual(s73, 442 / 24.0, places=4)
 
     def test_optional_end_time_cap_and_short_track_handling(self):
         # Cap at 10s when continuation wants 20.75s

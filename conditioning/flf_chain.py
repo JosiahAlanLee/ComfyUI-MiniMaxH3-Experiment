@@ -43,7 +43,7 @@ class H3FLFContinuationSchedule(io.ComfyNode):
                     dynamic_prompts=True, display_name="Shared motion prompt",
                     tooltip="Motion prompt used for every transition when shared prompt is on. Each image pair still gets its own image-aware encoding."),
                 io.Boolean.Input("loop_all", default=False, optional=True, display_name="loop all",
-                    tooltip="Add a last-to-first transition using the generated opening AV context. Connect cycles to the sampler, then use H3 Loop Output Trim after decoding."),
+                    tooltip="Add a last-to-first closing cycle using the generated opening AV context, automatically expanded to length + context + 12 (on H3's 5+17k grid) so the closing bridge has full unconstrained frame latitude. Connect cycles to the sampler, then use H3 Loop Output Trim after decoding."),
                 io.String.Input("loop_prompt", default="", optional=True, multiline=True,
                     dynamic_prompts=True, display_name="Last image to first image",
                     tooltip="Motion for closing the loop. Shared prompt overrides this when enabled."),

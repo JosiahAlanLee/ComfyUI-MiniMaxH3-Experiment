@@ -256,14 +256,24 @@ class FlowContinuationTests(unittest.TestCase):
             solver="euler",
             save_checkpoints=False,
         )
-        # Window 56, context 22, closing_window = max(56, 2*22+29) = 73 -> 56 + (56-22) + (73-22) = 141 frames!
+        # Window 56, context 22, closing_window = max(2*22+29, 56+22+12) = 90 (46f free >= 34f normal stride!)
+        # -> 56 + (56 - 22) + (90 - 22) = 158 frames!
         self.assertTrue(state["loop_closed"])
-        self.assertEqual(state["frames"], 141)
+        self.assertEqual(state["loop_window_frames"], 90)
+        self.assertEqual(state["frames"], 158)
         self.assertEqual(state["loop_trim_frames"], 22)
         v, a = out["samples"].unbind()
-        self.assertEqual(v.shape[2], video_latent_t(141))
-        self.assertEqual(a.shape[-1], c.audio_tick(141))
+        self.assertEqual(v.shape[2], video_latent_t(158))
+        self.assertEqual(a.shape[-1], c.audio_tick(158))
+        self.assertIn("Closing loop window: 90f (22f carry + 46f free + 22f opening).", report)
         self.assertIn("locked-opening max error video=0, audio=0", report)
+
+        # Verify built-in loop_closing_window stays on 5 + 17k and guarantees >= normal free frames across presets.
+        for win, ctx, exp_cw in ((56, 22, 90), (73, 22, 107), (90, 22, 124), (90, 39, 141), (107, 39, 158)):
+            cw = c.loop_closing_window(win, ctx)
+            self.assertEqual(cw, exp_cw)
+            self.assertEqual((cw - 5) % 17, 0)
+            self.assertGreaterEqual(cw - 2 * ctx, win - ctx)
 
     def test_standalone_previous_latent_preserves_window_local_keyframe_and_stitches(self):
         seen_t = []

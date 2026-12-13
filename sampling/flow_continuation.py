@@ -31,6 +31,7 @@ from .continuation import (
     audio_tick,
     av_streams,
     frame_count,
+    loop_closing_window,
     offset_positions,
     resize_source_masks,
     save_state,
@@ -1030,7 +1031,7 @@ class H3FlowContinuationSampler:
         if state and state.get("loop_closed") and cycles > completed:
             raise ValueError("This loop checkpoint is already closed.")
 
-        closing_window = max(window, 2 * context + 29) if loop_all else window
+        closing_window = loop_closing_window(window, context) if loop_all else window
         if cycles > completed:
             original_sources = prepare_prompt_blends(original_sources, cycles, window, context)
         scheduled = any(source.get(SCHEDULE_KEY) for source in original_sources)
@@ -1081,6 +1082,11 @@ class H3FlowContinuationSampler:
             f"audio {audio_ramp_mode}, cycles {completed} -> {max(cycles, completed)}.",
             "Per-token Diffusion-Forcing ODE (no KSamplerX0Inpaint output averaging).",
         ]
+        if loop_all:
+            free_mid = closing_window - 2 * context
+            report.append(
+                f"Closing loop window: {closing_window}f ({context}f carry + {free_mid}f free + {context}f opening)."
+            )
         if song_audio is not None:
             if song_latent is not None:
                 cov_s = (song_end_tick - song_origin_tick) / 40.0

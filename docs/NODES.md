@@ -513,6 +513,11 @@ No masks are required. Use the FL2VA model and its matching LoRA.
   the chosen setting. Saved explicit settings and legacy API calls are retained.
 - Connect the cycles output for one pass through the images. Fewer sampler
   cycles run only the initial transitions; extra cycles repeat the last pair.
+- **`loop all`:** adds a closing last-to-first cycle using the generated opening
+  AV context, automatically expanded to `max(2 × context + 29, length + context + 12)`
+  on H3's `5 + 17k` grid so the closing bridge always has at least as many
+  unconstrained middle frames as normal cycles (`46f` free at `56/22`, `63f` free
+  at `73/22` and `90/39`, `80f` free at `90/22` and `107/39`).
 - Blank prompts remain blank. This node does not average prompts or images.
 - The count selector uses native dynamic inputs, up to ComfyUI Autogrow's
   100-image limit. Increasing it preserves existing links and prompt drafts;

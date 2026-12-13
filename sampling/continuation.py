@@ -29,6 +29,11 @@ from ..conditioning.prompt_schedule import SCHEDULE_KEY, prepare_prompt_blends, 
 STATE_FORMAT = "h3_experiments_continuation_v1"
 
 
+def loop_closing_window(window, context):
+    """Phase-aligned (5 + 17k) closing window giving at least as many unconstrained middle frames as normal cycles."""
+    return max(2 * int(context) + 29, int(window) + int(context) + 12)
+
+
 def audio_tick(frame):
     return round(frame * 40 / FPS)
 
@@ -461,8 +466,8 @@ class H3ContinuationSampler:
             raise ValueError("Loop all needs an opening cycle and a closing cycle. Connect the FLF chain's cycles output.")
         if state and state.get("loop_closed") and cycles > completed:
             raise ValueError("This loop checkpoint is already closed. Resume from a checkpoint before the closing cycle to extend it.")
-        # Whole temporal groups keep both 39+51k-frame contexts aligned, with a free bridge between them.
-        closing_window = max(window, 2 * context + 29) if loop_all else window
+        # Phase-aligned (5 + 17k) closing window giving at least normal-cycle free latitude between carried and opening contexts.
+        closing_window = loop_closing_window(window, context) if loop_all else window
         if cycles > completed:
             original_sources = prepare_prompt_blends(original_sources, cycles, window, context)
         scheduled = any(source.get(SCHEDULE_KEY) for source in original_sources)
