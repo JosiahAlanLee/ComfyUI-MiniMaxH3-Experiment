@@ -1,0 +1,418 @@
+import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
+import { test } from "node:test";
+
+let extension;
+const listeners = new Map();
+const app = {
+    graph: null,
+    configuringGraph: false,
+    registerExtension: ext => { extension = ext; },
+};
+const api = {
+    addEventListener: (event, fn) => listeners.set(event, fn),
+};
+globalThis.h3GeminiTestApp = app;
+globalThis.h3GeminiTestApi = api;
+
+const source = (await readFile(new URL("../web/gemini_batch.js", import.meta.url), "utf8"))
+    .replace('import { app } from "../../scripts/app.js";', "const app = globalThis.h3GeminiTestApp;")
+    .replace('import { api } from "../../scripts/api.js";', "const api = globalThis.h3GeminiTestApi;");
+await import(`data:text/javascript;base64,${Buffer.from(source).toString("base64")}`);
+
+const flush = () => new Promise(resolve => queueMicrotask(resolve));
+const makeWidget = (name, value) => ({
+    name,
+    value,
+    hidden: false,
+    callback() {},
+    setValue(next) {
+        this.value = next;
+        this.callback?.(next);
+    },
+});
+
+class MockGraph {
+    constructor() {
+        this._nodes = [];
+        this.links = new Map();
+        this.nextLinkId = 1;
+    }
+    add(node) {
+        node.graph = this;
+        this._nodes.push(node);
+        return node;
+    }
+    remove(node) {
+        this._nodes = this._nodes.filter(n => n !== node);
+        node.graph = null;
+    }
+    getNodeById(id) {
+        return this._nodes.find(n => n.id === id) ?? null;
+    }
+}
+
+class MockNode {
+    constructor(id, type) {
+        this.id = id;
+        this.type = type;
+        this.comfyClass = type;
+        this.graph = null;
+        this.properties = {};
+        this.size = [400, 300];
+        this.inputs = [];
+        this.outputs = [];
+        this.widgets = [];
+        this._state = { mode: 0 };
+        this.dirtyCount = 0;
+    }
+    get mode() {
+        return this._state.mode;
+    }
+    set mode(value) {
+        this._state.mode = value;
+    }
+    addInput(name, type, extra = {}) {
+        const slot = { name, type, link: null, ...extra };
+        this.inputs.push(slot);
+        return slot;
+    }
+    addOutput(name, type) {
+        const slot = { name, type, links: [] };
+        this.outputs.push(slot);
+        return slot;
+    }
+    removeOutput(index) {
+        const out = this.outputs[index];
+        if (out && this.graph) {
+            for (const lid of [...(out.links ?? [])]) {
+                const link = this.graph.links.get(lid);
+                if (link) this.graph.getNodeById(link.target_id)?.disconnectInput(link.target_slot);
+            }
+        }
+        this.outputs.splice(index, 1);
+    }
+    findInputSlot(name) {
+        return this.inputs.findIndex(slot => slot.name === name);
+    }
+    getInputLink(slot) {
+        const lid = this.inputs[slot]?.link;
+        return lid != null ? this.graph?.links.get(lid) ?? null : null;
+    }
+    getOutputNodes(slot) {
+        const out = this.outputs[slot];
+        if (!out || !this.graph) return [];
+        const nodes = [];
+        for (const lid of out.links ?? []) {
+            const link = this.graph.links.get(lid);
+            const target = link && this.graph.getNodeById(link.target_id);
+            if (target) nodes.push(target);
+        }
+        return nodes;
+    }
+    connect(outSlot, target, inSlot) {
+        const targetIndex = typeof inSlot === "string" ? target.findInputSlot(inSlot) : inSlot;
+        if (targetIndex < 0) return null;
+        if (target.inputs[targetIndex].link != null) target.disconnectInput(targetIndex);
+        const id = this.graph.nextLinkId++;
+        const link = {
+            id,
+            origin_id: this.id,
+            origin_slot: outSlot,
+            target_id: target.id,
+            target_slot: targetIndex,
+            type: this.outputs[outSlot]?.type ?? "*",
+        };
+        this.graph.links.set(id, link);
+        this.outputs[outSlot].links ??= [];
+        this.outputs[outSlot].links.push(id);
+        target.inputs[targetIndex].link = id;
+        this.onConnectionsChange?.(2, outSlot, true, link);
+        target.onConnectionsChange?.(1, targetIndex, true, link);
+        return link;
+    }
+    disconnectInput(slot) {
+        const idx = typeof slot === "string" ? this.findInputSlot(slot) : slot;
+        if (idx < 0 || !this.inputs[idx]) return false;
+        const lid = this.inputs[idx].link;
+        if (lid == null) return false;
+        const link = this.graph.links.get(lid);
+        this.inputs[idx].link = null;
+        if (link) {
+            const origin = this.graph.getNodeById(link.origin_id);
+            if (origin?.outputs[link.origin_slot]?.links) {
+                origin.outputs[link.origin_slot].links = origin.outputs[link.origin_slot].links.filter(id => id !== lid);
+            }
+            this.graph.links.delete(lid);
+            origin?.onConnectionsChange?.(2, link.origin_slot, false, link);
+            this.onConnectionsChange?.(1, idx, false, link);
+        }
+        return true;
+    }
+    arrange() {}
+    computeSize() {
+        return this.size;
+    }
+    setSize(size) {
+        this.size = size;
+    }
+    setDirtyCanvas() {
+        this.dirtyCount++;
+    }
+    configure(info) {
+        if (info.mode != null) this.mode = info.mode;
+        if (info.properties) Object.assign(this.properties, info.properties);
+        this.onConfigure?.(info);
+    }
+}
+
+function makeSchedule(graph, id, count = 4, loop = true) {
+    const node = new MockNode(id, "H3ExperimentsFLFContinuationSchedule");
+    const countWidget = makeWidget("image_count", String(count));
+    const loopWidget = makeWidget("loop_all", loop);
+    const sharedWidget = makeWidget("shared_prompt", false);
+    node.widgets.push(countWidget, loopWidget, sharedWidget);
+    const rebuildSlots = n => {
+        const keep = node.inputs.filter(i => !i.name.startsWith("image_count."));
+        node.inputs = [...keep];
+        for (let i = 1; i <= n; i++) node.addInput(`image_count.images.image_${i}`, "IMAGE");
+        for (let i = 1; i < n; i++) node.addInput(`image_count.prompt_${i}`, "STRING");
+        if (!node.inputs.some(i => i.name === "loop_prompt")) node.addInput("loop_prompt", "STRING");
+    };
+    rebuildSlots(count);
+    countWidget.callback = next => rebuildSlots(Number(next));
+    node.addOutput("positive", "CONDITIONING");
+    node.addOutput("LATENT", "LATENT");
+    node.addOutput("cycles", "INT");
+    graph.add(node);
+    extension.nodeCreated(node);
+    return node;
+}
+
+function makeBatch(graph, id, count = 4, loop = true) {
+    const node = new MockNode(id, "H3ExperimentsGeminiFLFBatch");
+    const countWidget = makeWidget("image_count", String(count));
+    const loopWidget = makeWidget("image_count.loop_all", loop);
+    const sharedWidget = makeWidget("shared_prompt", "");
+    node.widgets.push(countWidget, loopWidget, sharedWidget);
+    for (let i = 1; i <= count; i++) node.addInput(`image_count.images.image_${i}`, "IMAGE");
+    node.addInput("shared_prompt", "STRING");
+    for (let i = 1; i <= count; i++) node.addOutput(`prompt_${i}`, "STRING");
+    graph.add(node);
+    extension.nodeCreated(node);
+    return node;
+}
+
+function makeImage(graph, id) {
+    const node = new MockNode(id, "LoadImage");
+    node.addOutput("IMAGE", "IMAGE");
+    graph.add(node);
+    return node;
+}
+
+function promptLinks(schedule) {
+    return schedule.inputs
+        .filter(i => i.name === "loop_prompt" || i.name.startsWith("image_count.prompt_"))
+        .map(i => [i.name, schedule.getInputLink(schedule.findInputSlot(i.name))?.origin_id ?? null]);
+}
+
+function imageLinks(node) {
+    return node.inputs
+        .filter(i => i.name.startsWith("image_count.images.image_"))
+        .map(i => [i.name, node.getInputLink(node.findInputSlot(i.name))?.origin_id ?? null]);
+}
+
+test("bypassing Gemini batch disconnects FLF prompts while keeping images, and unbypassing reconnects them", async () => {
+    const graph = new MockGraph();
+    app.graph = graph;
+    const schedule = makeSchedule(graph, 233, 4, true);
+    const batch = makeBatch(graph, 334, 4, true);
+    const imgs = [1, 2, 3, 4].map(i => makeImage(graph, 350 + i));
+    imgs.forEach((img, i) => img.connect(0, schedule, `image_count.images.image_${i + 1}`));
+
+    // Attach via cycles gesture.
+    const cyclesIdx = batch.findInputSlot("cycles");
+    assert.equal(batch.onConnectInput(cyclesIdx, "INT", schedule.outputs[2], schedule, 2), false);
+    await flush();
+
+    assert.deepEqual(promptLinks(schedule), [
+        ["image_count.prompt_1", 334],
+        ["image_count.prompt_2", 334],
+        ["image_count.prompt_3", 334],
+        ["loop_prompt", 334],
+    ]);
+    assert.deepEqual(imageLinks(batch), [
+        ["image_count.images.image_1", 351],
+        ["image_count.images.image_2", 352],
+        ["image_count.images.image_3", 353],
+        ["image_count.images.image_4", 354],
+    ]);
+    assert.equal(batch.properties.h3_flf_schedule_id, 233);
+    assert.equal(batch.inputs[cyclesIdx].label, "FLF #233 · 4 images · 4 pairs · loop");
+
+    // Bypass batch (mode = 4, same path as Ctrl+B and Bypass Group Nodes).
+    batch.mode = 4;
+    await flush();
+
+    assert.deepEqual(promptLinks(schedule), [
+        ["image_count.prompt_1", null],
+        ["image_count.prompt_2", null],
+        ["image_count.prompt_3", null],
+        ["loop_prompt", null],
+    ]);
+    // Image mirrors stay intact while bypassed.
+    assert.deepEqual(imageLinks(batch), [
+        ["image_count.images.image_1", 351],
+        ["image_count.images.image_2", 352],
+        ["image_count.images.image_3", 353],
+        ["image_count.images.image_4", 354],
+    ]);
+    assert.equal(batch.properties.h3_flf_paused, true);
+    assert.equal(batch.inputs[cyclesIdx].label, "FLF #233 · 4 images · 4 pairs · loop · bypassed");
+
+    // Enabling shared_prompt while Gemini is bypassed is allowed, then cleared when Gemini turns back on.
+    schedule.widgets.find(w => w.name === "shared_prompt").setValue(true);
+    assert.equal(schedule.widgets.find(w => w.name === "shared_prompt").value, true);
+
+    // Unbypass batch (mode = 0, same path as Ctrl+B and Set Group Nodes to Always).
+    batch.mode = 0;
+    await flush();
+
+    assert.equal(schedule.widgets.find(w => w.name === "shared_prompt").value, false);
+    assert.equal(batch.properties.h3_flf_paused, undefined);
+    assert.deepEqual(promptLinks(schedule), [
+        ["image_count.prompt_1", 334],
+        ["image_count.prompt_2", 334],
+        ["image_count.prompt_3", 334],
+        ["loop_prompt", 334],
+    ]);
+    assert.equal(batch.inputs[cyclesIdx].label, "FLF #233 · 4 images · 4 pairs · loop");
+});
+
+test("muted mode (2) and schedule edits while bypassed stay disconnected until reactivated", async () => {
+    const graph = new MockGraph();
+    app.graph = graph;
+    const schedule = makeSchedule(graph, 10, 3, true);
+    const batch = makeBatch(graph, 20, 3, true);
+    const img1 = makeImage(graph, 101);
+    const img2 = makeImage(graph, 102);
+    const img3 = makeImage(graph, 103);
+    const imgNew = makeImage(graph, 104);
+    img1.connect(0, schedule, "image_count.images.image_1");
+    img2.connect(0, schedule, "image_count.images.image_2");
+    img3.connect(0, schedule, "image_count.images.image_3");
+
+    batch.onConnectInput(batch.findInputSlot("cycles"), "INT", schedule.outputs[2], schedule, 2);
+    await flush();
+
+    // Mute (mode = 2) disconnects prompts too.
+    batch.mode = 2;
+    await flush();
+    assert.deepEqual(promptLinks(schedule), [
+        ["image_count.prompt_1", null],
+        ["image_count.prompt_2", null],
+        ["loop_prompt", null],
+    ]);
+    assert.match(batch.inputs.find(i => i.name === "cycles").label, /· muted$/);
+
+    // Swap image 2 and turn off loop_all on schedule while batch is muted.
+    imgNew.connect(0, schedule, "image_count.images.image_2");
+    schedule.widgets.find(w => w.name === "loop_all").setValue(false);
+    await flush();
+
+    // Prompts remain disconnected, but image 2 mirror and loop_all stay synced.
+    assert.deepEqual(promptLinks(schedule), [
+        ["image_count.prompt_1", null],
+        ["image_count.prompt_2", null],
+        ["loop_prompt", null],
+    ]);
+    assert.equal(batch.getInputLink(batch.findInputSlot("image_count.images.image_2"))?.origin_id, 104);
+    assert.equal(batch.outputs.length, 2);
+
+    // Reactivate -> reconnects only prompt_1 and prompt_2 (loop_all is false).
+    batch.mode = 0;
+    await flush();
+    assert.deepEqual(promptLinks(schedule), [
+        ["image_count.prompt_1", 20],
+        ["image_count.prompt_2", 20],
+        ["loop_prompt", null],
+    ]);
+});
+
+test("reloading a bypassed workflow preserves link target and self-heals legacy bypassed prompt links", async () => {
+    const graph = new MockGraph();
+    app.graph = graph;
+    const schedule = makeSchedule(graph, 50, 3, false);
+    const batch = makeBatch(graph, 60, 3, false);
+
+    // Simulate reload of a saved bypassed workflow (disconnected prompts + saved schedule id).
+    app.configuringGraph = true;
+    batch.configure({
+        mode: 4,
+        properties: { h3_flf_sync: true, h3_flf_schedule_id: 50, h3_flf_paused: true },
+    });
+    app.configuringGraph = false;
+    await flush();
+
+    assert.deepEqual(promptLinks(schedule), [
+        ["image_count.prompt_1", null],
+        ["image_count.prompt_2", null],
+        ["loop_prompt", null],
+    ]);
+    assert.match(batch.inputs.find(i => i.name === "cycles").label, /FLF #50.*bypassed/);
+
+    // Unbypassing after reload reconnects prompts cleanly.
+    batch.mode = 0;
+    await flush();
+    assert.deepEqual(promptLinks(schedule), [
+        ["image_count.prompt_1", 60],
+        ["image_count.prompt_2", 60],
+        ["loop_prompt", null],
+    ]);
+
+    // Simulate loading a legacy workflow saved bypassed WITH prompt links still attached.
+    const graph2 = new MockGraph();
+    app.graph = graph2;
+    const schedule2 = makeSchedule(graph2, 70, 3, false);
+    const batch2 = makeBatch(graph2, 80, 3, false);
+    batch2.connect(0, schedule2, "image_count.prompt_1");
+    batch2.connect(1, schedule2, "image_count.prompt_2");
+    app.configuringGraph = true;
+    batch2.configure({ mode: 4, properties: { h3_flf_sync: true } });
+    app.configuringGraph = false;
+    await flush();
+
+    assert.equal(batch2.properties.h3_flf_schedule_id, 70);
+    assert.equal(batch2.properties.h3_flf_paused, true);
+    assert.deepEqual(promptLinks(schedule2), [
+        ["image_count.prompt_1", null],
+        ["image_count.prompt_2", null],
+        ["loop_prompt", null],
+    ]);
+});
+
+test("manual disconnect of prompt_1 while active still detaches cleanly without snapping back", async () => {
+    const graph = new MockGraph();
+    app.graph = graph;
+    const schedule = makeSchedule(graph, 90, 3, false);
+    const batch = makeBatch(graph, 91, 3, false);
+
+    batch.onConnectInput(batch.findInputSlot("cycles"), "INT", schedule.outputs[2], schedule, 2);
+    await flush();
+    assert.equal(batch.properties.h3_flf_schedule_id, 90);
+
+    // Manually disconnect prompt_1 while active.
+    schedule.disconnectInput("image_count.prompt_1");
+    await flush();
+
+    assert.equal(batch.properties.h3_flf_schedule_id, undefined);
+    assert.equal(batch.inputs.find(i => i.name === "cycles").label, "Drop FLF cycles here");
+    assert.equal(batch.widgets.find(w => w.name === "image_count").hidden, false);
+
+    // Bypassing and unbypassing a detached batch does NOT hijack the old schedule.
+    batch.mode = 4;
+    await flush();
+    batch.mode = 0;
+    await flush();
+    assert.equal(schedule.getInputLink(schedule.findInputSlot("image_count.prompt_1")), null);
+});

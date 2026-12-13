@@ -5,6 +5,8 @@ const BATCH = "H3ExperimentsGeminiFLFBatch";
 const FLF = "H3ExperimentsFLFContinuationSchedule";
 const imageName = i => `image_count.images.image_${i}`;
 const promptName = i => `image_count.prompt_${i}`;
+const isPromptSlot = name => name === "loop_prompt" || /^image_count\.prompt_\d+$/.test(name);
+const isInactive = node => node.mode === 2 || node.mode === 4;
 const widget = (node, name) => node.widgets.find(w => w.name === name);
 
 function batchById(id) {
@@ -105,10 +107,70 @@ function resize(batch, count, loop) {
     batch.setDirtyCanvas(true, true);
 }
 
+function disconnectPrompts(batch, schedule) {
+    let changed = false;
+    for (const input of schedule.inputs ?? []) {
+        if (!isPromptSlot(input.name)) continue;
+        if (source(schedule, input.name)?.origin_id === batch.id) {
+            schedule.disconnectInput(schedule.findInputSlot(input.name));
+            changed = true;
+        }
+    }
+    if (changed) schedule.setDirtyCanvas?.(true, true);
+}
+
 function linkedSchedule(batch) {
     if (!batch.properties.h3_flf_sync || !batch.graph) return;
-    return batch.getOutputNodes(0)?.find(node => node.type === FLF &&
+    const wired = batch.getOutputNodes(0)?.find(node => node.type === FLF &&
         source(node, promptName(1))?.origin_id === batch.id);
+    if (wired) {
+        batch.properties.h3_flf_schedule_id = wired.id;
+        return wired;
+    }
+    if (!batch.properties.h3_flf_paused && !isInactive(batch)) {
+        delete batch.properties.h3_flf_schedule_id;
+        return;
+    }
+    const savedId = batch.properties.h3_flf_schedule_id;
+    const saved = savedId != null && batch.graph.getNodeById(savedId);
+    const current = saved?.type === FLF ? source(saved, promptName(1)) : null;
+    if (saved?.type === FLF && (!current || current.origin_id === batch.id)) return saved;
+    delete batch.properties.h3_flf_paused;
+    delete batch.properties.h3_flf_schedule_id;
+}
+
+function scheduleBatch(schedule) {
+    if (!schedule.graph) return;
+    const link = source(schedule, promptName(1));
+    const wired = link && schedule.graph.getNodeById(link.origin_id);
+    if (wired?.type === BATCH && wired.properties.h3_flf_sync) return wired;
+    const nodes = schedule.graph._nodes ?? schedule.graph.nodes ?? [];
+    return nodes.find(node => node.type === BATCH &&
+        node.properties?.h3_flf_sync &&
+        node.properties?.h3_flf_paused &&
+        String(node.properties?.h3_flf_schedule_id) === String(schedule.id));
+}
+
+function watchMode(batch, onChange) {
+    let proto = batch;
+    let desc;
+    while (proto && !(desc = Object.getOwnPropertyDescriptor(proto, "mode"))) {
+        proto = Object.getPrototypeOf(proto);
+    }
+    if (desc && !desc.configurable) return;
+    let fallback = batch.mode ?? 0;
+    const get = desc?.get ? function () { return desc.get.call(this); } : () => fallback;
+    const set = desc?.set ? function (value) { desc.set.call(this, value); } : value => { fallback = value; };
+    Object.defineProperty(batch, "mode", {
+        configurable: true,
+        enumerable: desc?.enumerable ?? true,
+        get,
+        set(value) {
+            const prev = get.call(this);
+            set.call(this, value);
+            if (prev !== value) onChange(this, value, prev);
+        },
+    });
 }
 
 function refresh(batch, schedule = linkedSchedule(batch)) {
@@ -133,26 +195,38 @@ function refresh(batch, schedule = linkedSchedule(batch)) {
     }
     const gesture = batch.inputs.find(slot => slot.name === "cycles");
     const cycles = count - 1 + Number(loop);
+    const inactive = isInactive(batch);
+    const state = batch.mode === 4 ? " · bypassed" : batch.mode === 2 ? " · muted" : "";
     gesture.label = schedule
-        ? `FLF #${schedule.id} · ${count} images · ${cycles} pair${cycles === 1 ? "" : "s"}${loop ? " · loop" : ""}`
+        ? `FLF #${schedule.id} · ${count} images · ${cycles} pair${cycles === 1 ? "" : "s"}${loop ? " · loop" : ""}${state}`
         : "Drop FLF cycles here";
     resize(batch, count, loop);
     if (!schedule) return;
     for (let i = 1; i <= count; i++) {
         mirror(schedule, imageName(i), batch);
-        if (i < count) wire(batch, i - 1, schedule, promptName(i));
     }
+    if (inactive) {
+        batch.properties.h3_flf_paused = true;
+        disconnectPrompts(batch, schedule);
+        return;
+    }
+    if (batch.properties.h3_flf_paused) {
+        delete batch.properties.h3_flf_paused;
+        const shared = widget(schedule, "shared_prompt");
+        if (shared?.value) {
+            shared.value = false;
+            shared.callback?.(false);
+        }
+    }
+    for (let i = 1; i < count; i++) wire(batch, i - 1, schedule, promptName(i));
     if (loop) wire(batch, count - 1, schedule, "loop_prompt");
+    schedule.setDirtyCanvas?.(true, true);
 }
 
 function attach(batch, schedule) {
     if (!batch.graph || schedule.graph !== batch.graph) return;
     const old = linkedSchedule(batch);
-    if (old && old !== schedule) {
-        for (const input of old.inputs) {
-            if (source(old, input.name)?.origin_id === batch.id) old.disconnectInput(old.findInputSlot(input.name));
-        }
-    }
+    if (old && old !== schedule) disconnectPrompts(batch, old);
     const previous = source(schedule, promptName(1));
     const gemini = previous && schedule.graph.getNodeById(previous.origin_id);
     if (gemini?.type === "GeminiNodeV3" && !source(batch, "shared_prompt") &&
@@ -160,7 +234,7 @@ function attach(batch, schedule) {
         mirror(gemini, "model.prompt", batch, "shared_prompt");
     }
     const shared = widget(schedule, "shared_prompt");
-    if (shared.value) {
+    if (shared.value && !isInactive(batch)) {
         shared.value = false;
         shared.callback?.(false);
     }
@@ -171,11 +245,15 @@ function attach(batch, schedule) {
         }
     }
     batch.properties.h3_flf_sync = true;
+    batch.properties.h3_flf_schedule_id = schedule.id;
+    if (isInactive(batch)) batch.properties.h3_flf_paused = true;
+    else delete batch.properties.h3_flf_paused;
     refresh(batch, schedule);
 }
 
 // FLF already depends on these strings. Treat the reverse drag as a wiring
-// gesture only. The first forward prompt link identifies the schedule on reload.
+// gesture only. The first forward prompt link (or saved schedule id while bypassed)
+// identifies the schedule on reload.
 function setupBatch(batch) {
     batch.addInput("cycles", "INT", { tooltip: "Drop FLF cycles here to sync images and wire the motion prompts." });
     layoutPairs(batch);
@@ -193,6 +271,17 @@ function setupBatch(batch) {
         refresh(batch);
         return result;
     };
+    const load = batch.configure;
+    if (typeof load === "function") {
+        batch.configure = function () {
+            this.h3Configuring = true;
+            try {
+                return load.apply(this, arguments);
+            } finally {
+                this.h3Configuring = false;
+            }
+        };
+    }
     const configure = batch.onConfigure;
     batch.onConfigure = function () {
         const result = configure?.apply(this, arguments);
@@ -207,6 +296,10 @@ function setupBatch(batch) {
         }
         return result;
     };
+    watchMode(batch, () => {
+        if (batch.h3Configuring || app.configuringGraph) return;
+        refresh(batch);
+    });
     refresh(batch);
 }
 
@@ -217,9 +310,8 @@ function watchSchedule(schedule) {
         pending = true;
         queueMicrotask(() => {
             pending = false;
-            const link = schedule.graph && source(schedule, promptName(1));
-            const batch = link && schedule.graph.getNodeById(link.origin_id);
-            if (batch?.type === BATCH && batch.properties.h3_flf_sync) refresh(batch, schedule);
+            const batch = scheduleBatch(schedule);
+            if (batch) refresh(batch, schedule);
         });
     }
     for (const name of ["image_count", "loop_all"]) {
