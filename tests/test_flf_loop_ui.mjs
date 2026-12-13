@@ -67,8 +67,19 @@ test("new and legacy workflows restore using schema order", async () => {
     const node = new Chain();
     assert.equal(
         node.widgets.indexOf(field(node, "trigger_word")) + 1,
+        node.widgets.indexOf(field(node, "shared_prompt_text")),
+    );
+    assert.equal(
+        node.widgets.indexOf(field(node, "shared_prompt_text")) + 1,
         node.widgets.indexOf(field(node, "shared_audio_prompt")),
     );
+    field(node, "shared_prompt").setValue(true);
+    assert.equal(field(node, "shared_prompt_text").hidden, false);
+    assert.equal(
+        node.widgets.indexOf(field(node, "trigger_word")) + 1,
+        node.widgets.indexOf(field(node, "shared_prompt_text")),
+    );
+    field(node, "shared_prompt").setValue(false);
     field(node, "loop_all").setValue(true);
     field(node, "loop_prompt").setValue("closing draft");
     field(node, "shared_audio_prompt").setValue("driving retro synth groove");

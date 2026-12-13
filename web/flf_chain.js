@@ -52,7 +52,7 @@ function rebuildSections(node) {
     }
     const saved = node.properties.h3_flf_prompts ??= {};
     const count = Number(node.widgets.find(widget => widget.name === "image_count").value);
-    const controls = [reanchor, shared, loop, sharedText, triggerWord, sharedAudio].filter(Boolean);
+    const controls = [reanchor, shared, loop, triggerWord, sharedText, sharedAudio].filter(Boolean);
     const prompts = node.widgets.filter(widget => promptName.test(widget.name));
     node.widgets = node.widgets.filter(widget => !controls.includes(widget) && !prompts.includes(widget));
     node.widgets.push(...controls);
