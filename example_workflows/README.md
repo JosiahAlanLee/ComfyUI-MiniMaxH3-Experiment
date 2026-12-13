@@ -97,6 +97,39 @@ instructions, and a resolution/frame-count reference.
 - Needs only this pack; `ModelPreviewOverrideKJ` (`ComfyUI-KJNodes` +
   `taeh3.safetensors`) is optional and can be bypassed or deleted.
 
+## Multi-image continuous flow loop
+
+Two companion 8-image seamless loop workflows built around
+`H3ExperimentsFLFContinuationSchedule`, `H3ExperimentsFlowContinuationSampler`,
+`H3ExperimentsLoopOutputTrim`, and a compact `H3 Flow Continuation Sampler`
+subgraph (`H3ExperimentsBypassLoRA` + `H3ExperimentsSelectiveLoRA` +
+`H3ExperimentsCustomSigmas`):
+
+- `H3_Multi_Image_Flow.json` — clean local workflow with open manual prompt
+  boxes (no partner/API nodes, runs without a Comfy.org sign-in).
+- `H3_Multi_Image_Flow_Auto_Prompt.json` — same workflow plus the optional
+  `Gemini Auto-Prompts` group (`H3ExperimentsGeminiFLFBatch` +
+  `H3ExperimentsPromptSelector`, bypassed by default). Un-bypassing the group
+  automatically reconnects all transition prompts and generates per-pair
+  descriptions (*uses ComfyUI API credits*); bypassing it disconnects the wires
+  and reopens manual prompt boxes.
+
+Key settings exposed on `H3 Flow Continuation Sampler`:
+
+- **LoRAs (all in bypass mode):** AnimateDiff V2 (`0.78`, sigma `1.0 → 0.6`),
+  Turbo 8-step (`bypass_turbo: false` = 8-step Turbo; `true` = 20-step base H3
+  without Turbo), and Kijai's Open-H3-Regen-2K Realism refiner sliced to blocks
+  `25–49` MLP via `H3ExperimentsSelectiveLoRA` (`0.6`, sigma `0.78 → 0`;
+  `bypass_realism: true` skips it).
+- **Window length vs. `context_frames`:** use `context_frames = 22` for `56` or
+  `73`-frame windows and `39` for `90`-frame windows. With `loop_all` enabled,
+  the closing cycle expands automatically on H3's `5 + 17k` grid so the loop
+  bridge has full unconstrained frame latitude.
+- **Optional KJNodes extras:** `Fast Preview` (`ModelPreviewOverrideKJ` +
+  `taeh3.safetensors`) and `Sage Attention`
+  (`MiniMaxH3MemoryEfficientSageAttentionPatch` + `sageattention`) are both
+  bypassed by default, so `ComfyUI-KJNodes` is completely optional.
+
 ## Model selections
 
 These are the filenames saved in the examples. Select equivalent files from
@@ -108,6 +141,7 @@ LoRAs matched; the examples do not download missing models.
 | Concentric FL2VA model | `models/diffusion_models` | `minimax_h3_fl2va_pruned_int8_convrot.safetensors` |
 | Concentric eight-step LoRA | `models/loras` | `minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors` |
 | AnimateDiff V2 motion LoRA | `models/loras` | `H3_AnimateDiff_V2_768.safetensors` |
+| Realism late-MLP refiner LoRA | `models/loras` | `minimax_h3_open_regenerate_2k_refiner_rank_16_bf16.safetensors` |
 | Omni Ref2VA model | `models/diffusion_models` | `minimax_h3_ref2va_pruned_nvfp4.safetensors` |
 | Omni eight-step LoRA | `models/loras` | `minimax_h3_ref2v_turbo_8step_v1.0_768p_comfyui_bf16.safetensors` |
 | H3 Qwen3-VL encoder | `models/text_encoders` | `qwen3vl_32b_minimax_h3_nvfp4_awq.safetensors` |
