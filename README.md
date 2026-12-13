@@ -10,8 +10,8 @@ git clone https://github.com/Kentskooking/ComfyUI-MiniMaxH3-Experiment.git Comfy
 
 Install `requirements.txt` in ComfyUI's Python environment if needed, then restart ComfyUI and refresh the browser.
 
-Start with the [concentric canvas workflow](example_workflows/MiniMax_H3_Concentric_RedGreen_Canvas_8step.json): upload the included mask, choose Canvas/Red/Green images, and edit the prompts.
+Start with the [8-image continuous flow loop](example_workflows/H3_Multi_Image_Flow.json) (or the [Gemini Auto-Prompt variant](example_workflows/H3_Multi_Image_Flow_Auto_Prompt.json)), the [AnimateDiff V2 basic workflow](example_workflows/H3_AnimateDiff_Lora_Basic_Workflow.json), or the [concentric canvas workflow](example_workflows/MiniMax_H3_Concentric_RedGreen_Canvas_8step.json).
 
-Examples require VideoHelperSuite, KJNodes, and Essentials. Models are not included.
+The Multi-Image Flow and AnimateDiff V2 workflows require only this pack (KJNodes live preview and SageAttention are optional). Older canvas/blend examples require VideoHelperSuite, KJNodes, and Essentials. Models are not included.
 
 [Example setup](example_workflows/README.md) · [Node reference](docs/NODES.md) · [Code map](docs/DEVELOPMENT.md) · [MIT license](LICENSE)
