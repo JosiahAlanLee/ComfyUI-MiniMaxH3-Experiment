@@ -232,3 +232,150 @@ class GeminiBatchTests(unittest.IsolatedAsyncioTestCase):
                 graph["334"]["inputs"]["seed"] += 1
                 await self.run_graph(graph, engine)
                 self.assertEqual(request.await_count, 20)
+
+
+class GeminiBatchAPITests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.batch_api = harness.pack.NODE_CLASS_MAPPINGS["H3ExperimentsGeminiFLFBatchAPI"]
+        self.mod = harness.pack.conditioning.gemini_batch
+        self.enterContext(patch.dict(nodes.NODE_CLASS_MAPPINGS, {
+            **harness.pack.NODE_CLASS_MAPPINGS, "TestStill": TestStill, "ImageFromBatch": ImageFromBatch,
+        }))
+
+    def api_workflow(self, count=4, loop=True, model="Gemini 3.8 Flash", extra_model=None):
+        inp = {
+            "model": model,
+            "model.thinking_level": "LOW",
+            "seed": 1255905778,
+            "max_output_tokens": 32768,
+            "shared_prompt": "Describe the transition.",
+            "image_count": str(count),
+            "image_count.loop_all": loop,
+            **{f"image_count.images.image_{i}": [f"img{i}", 0] for i in range(1, count + 1)},
+        }
+        if extra_model:
+            inp.update(extra_model)
+        return {
+            "334": {"class_type": "H3ExperimentsGeminiFLFBatchAPI", "inputs": inp},
+            **{f"img{i}": {"class_type": "TestStill", "inputs": {"number": i, "size": 1}}
+               for i in range(1, count + 1)},
+        }
+
+    async def run_graph(self, graph, engine=None, error=None):
+        engine = engine or executor()
+        engine.server.send_sync.reset_mock()
+        with patch.object(execution.logging, "error"):
+            await engine.execute_async(graph, str(uuid4()), extra_data={"client_id": "browser"}, execute_outputs=["334"])
+        if error:
+            self.assertFalse(engine.success)
+            self.assertIn(error, str(engine.status_messages))
+            return
+        self.assertTrue(engine.success, str(engine.status_messages)[:1200])
+        return [values[0] for values in engine.caches.outputs.get_local("334").outputs]
+
+    def test_schema_is_not_partner_api_node_and_resolves_keys(self):
+        import os
+        import tempfile
+        from pathlib import Path
+
+        schema = self.batch_api.define_schema()
+        schema.finalize()
+        schema.validate()
+        self.assertFalse(schema.is_api_node)
+        self.assertTrue(schema.enable_expand)
+        self.assertEqual(len(schema.outputs), 100)
+        model_keys = [opt.key for opt in schema.inputs[0].options]
+        self.assertIn("Gemini 3.8 Flash", model_keys)
+        self.assertIn("Custom model", model_keys)
+
+        with tempfile.TemporaryDirectory() as td:
+            with patch.object(self.mod.folder_paths, "get_user_directory", return_value=td):
+                with patch.dict(os.environ, {}, clear=True):
+                    with self.assertRaisesRegex(ValueError, "GEMINI_API_KEY"):
+                        self.mod.resolve_gemini_api_key()
+                    key_file = Path(td) / self.mod.GEMINI_API_KEY_FILENAME
+                    key_file.write_text('# comment\nGEMINI_API_KEY="AIzaFileKey123"\n', encoding="utf-8")
+                    self.assertEqual(self.mod.resolve_gemini_api_key(), "AIzaFileKey123")
+                with patch.dict(os.environ, {"GOOGLE_API_KEY": "AIzaGoogleEnv"}, clear=True):
+                    self.assertEqual(self.mod.resolve_gemini_api_key(), "AIzaGoogleEnv")
+                with patch.dict(os.environ, {"GEMINI_API_KEY": "AIzaPrimaryEnv", "GOOGLE_API_KEY": "AIzaGoogleEnv"}, clear=True):
+                    self.assertEqual(self.mod.resolve_gemini_api_key(), "AIzaPrimaryEnv")
+
+    def test_encode_image_and_extract_direct_response_filters_thoughts(self):
+        img = torch.rand(1, 16, 24, 3)
+        part = self.mod._encode_image_part(img)
+        self.assertEqual(part["inlineData"]["mimeType"], "image/png")
+        self.assertTrue(len(part["inlineData"]["data"]) > 20)
+
+        text, tokens = self.mod._extract_direct_response({
+            "candidates": [{
+                "content": {
+                    "parts": [
+                        {"text": "internal chain of thought", "thought": True},
+                        {"text": "Smooth surreal zoom into the horizon."},
+                    ]
+                }
+            }],
+            "usageMetadata": {"totalTokenCount": 1420},
+        })
+        self.assertEqual(text, "Smooth surreal zoom into the horizon.")
+        self.assertEqual(tokens, 1420)
+
+        with self.assertRaisesRegex(ValueError, "SAFETY"):
+            self.mod._extract_direct_response({
+                "candidates": [],
+                "promptFeedback": {"blockReason": "SAFETY", "blockReasonMessage": "blocked"},
+            })
+
+    async def test_api_key_batch_caching_token_status_and_custom_model(self):
+        calls = []
+
+        async def fake_call(*, api_key, model_id, prompt, images, thinking_level, max_output_tokens, seed):
+            self.assertEqual(api_key, "AIzaUnitTestKey")
+            pair = tuple(int(t.item()) for t in images)
+            calls.append((model_id, thinking_level, pair))
+            return f"motion {pair[0]}->{pair[1]}", 500
+
+        def summaries(engine):
+            return [
+                data["output"]["h3_gemini_status"][0]
+                for event, data, *_ in (call.args for call in engine.server.send_sync.call_args_list)
+                if event == "executed" and data["display_node"] == "334"
+                and "h3_gemini_status" in (data["output"] or {})
+            ]
+
+        graph = self.api_workflow(count=4, loop=True)
+        engine = executor()
+        with (
+            patch.object(self.mod, "resolve_gemini_api_key", return_value="AIzaUnitTestKey"),
+            patch.object(self.mod, "_call_gemini_api_direct", side_effect=fake_call),
+        ):
+            out1 = await self.run_graph(graph, engine)
+            self.assertEqual(out1[:4], ["motion 1->2", "motion 2->3", "motion 3->4", "motion 4->1"])
+            self.assertEqual(len(calls), 4)
+            self.assertEqual(calls[0][0], "gemini-3.8-flash")
+            self.assertEqual(summaries(engine), [{"cached": 0, "generated": 4, "tokens": 2000, "billing": "api_key"}])
+
+            # Change image 4 only -> reuses 1->2 and 2->3 from cache, regenerates 3->4 and 4->1!
+            graph["img4"]["inputs"]["number"] = 40
+            out2 = await self.run_graph(graph, engine)
+            self.assertEqual(out2[:4], ["motion 1->2", "motion 2->3", "motion 3->40", "motion 40->1"])
+            self.assertEqual(len(calls), 6)
+            self.assertEqual(summaries(engine), [{"cached": 2, "generated": 2, "tokens": 1000, "billing": "api_key"}])
+
+            # Custom model ID routes cleanly.
+            custom_graph = self.api_workflow(
+                count=2, loop=False, model="Custom model",
+                extra_model={"model.custom_model_id": "gemini-3.1-pro-preview", "model.thinking_level": "DEFAULT"},
+            )
+            out3 = await self.run_graph(custom_graph)
+            self.assertEqual(out3[0], "motion 1->2")
+            self.assertEqual(calls[-1], ("gemini-3.1-pro-preview", "DEFAULT", (1, 2)))
+
+        # Preflight fails before any API call when key is missing.
+        with (
+            patch.object(self.mod, "resolve_gemini_api_key", side_effect=ValueError("Missing Google AI Studio API key.")),
+            patch.object(self.mod, "_call_gemini_api_direct", new_callable=AsyncMock) as mocked,
+        ):
+            await self.run_graph(self.api_workflow(count=2, loop=False), error="Missing Google AI Studio API key")
+            mocked.assert_not_awaited()

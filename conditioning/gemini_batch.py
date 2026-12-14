@@ -1,7 +1,16 @@
 """One Gemini motion description per consecutive FLF image pair."""
 
+import base64
 from dataclasses import dataclass
 from decimal import Decimal
+from io import BytesIO
+import os
+from pathlib import Path
+
+import aiohttp
+import folder_paths
+import numpy as np
+from PIL import Image
 
 from comfy_api.latest import io
 from comfy_execution.graph_utils import GraphBuilder
@@ -11,6 +20,15 @@ from .flf_chain import flf_image_inputs
 
 
 MAX_IMAGES = 100
+GEMINI_API_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/models"
+GEMINI_API_KEY_FILENAME = "h3_gemini_api_key.txt"
+GEMINI_DIRECT_MODELS = {
+    "Gemini 3.8 Flash": ("gemini-3.8-flash", ["LOW", "MEDIUM", "HIGH"]),
+    "Gemini 3.7 Flash": ("gemini-3.7-flash", ["LOW", "MEDIUM", "HIGH"]),
+    "Gemini 3.5 Flash": ("gemini-3.5-flash", ["MINIMAL", "LOW", "MEDIUM", "HIGH"]),
+    "Gemini 3.1 Pro": ("gemini-3.1-pro-preview", ["LOW", "HIGH"]),
+    "Gemini 3.1 Flash-Lite": ("gemini-3.1-flash-lite-preview", ["LOW", "HIGH"]),
+}
 PairResult = io.Custom("H3_GEMINI_FLF_PAIR")
 
 
@@ -18,11 +36,144 @@ PairResult = io.Custom("H3_GEMINI_FLF_PAIR")
 class _PairResult:
     text: str
     prompt_id: str
-    credits: float | None
+    credits: float | None = None
+    tokens: int | None = None
+    billing: str = "credits"
 
 
 def _prompt_outputs():
     return [io.String.Output(f"prompt_{i}") for i in range(1, MAX_IMAGES + 1)]
+
+
+def _parse_key_file(path):
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if "=" in line:
+            head, value = line.split("=", 1)
+            if head.strip() in ("GEMINI_API_KEY", "GOOGLE_API_KEY"):
+                line = value.strip()
+        line = line.strip("\"'").strip()
+        if line:
+            return line
+    return ""
+
+
+def resolve_gemini_api_key():
+    """Read Google AI Studio API key from GEMINI_API_KEY / GOOGLE_API_KEY env var or ComfyUI user file."""
+    for env_name in ("GEMINI_API_KEY", "GOOGLE_API_KEY"):
+        val = os.environ.get(env_name, "").strip().strip("\"'")
+        if val:
+            return val
+    key_path = Path(folder_paths.get_user_directory()) / GEMINI_API_KEY_FILENAME
+    if key_path.is_file():
+        key = _parse_key_file(key_path)
+        if key:
+            return key
+    raise ValueError(
+        f"Missing Google AI Studio API key. Set the GEMINI_API_KEY environment variable "
+        f"(recommended) or save your key in {key_path}."
+    )
+
+
+def _encode_image_part(image_tensor):
+    frame = image_tensor[0] if image_tensor.ndim == 4 else image_tensor
+    arr = np.clip(frame.detach().cpu().float().numpy() * 255.0, 0.0, 255.0).astype(np.uint8)
+    if arr.ndim == 2:
+        pil_img = Image.fromarray(arr, mode="L").convert("RGB")
+    elif arr.shape[-1] == 1:
+        pil_img = Image.fromarray(arr[..., 0], mode="L").convert("RGB")
+    elif arr.shape[-1] == 4:
+        pil_img = Image.fromarray(arr, mode="RGBA")
+    else:
+        pil_img = Image.fromarray(arr[..., :3], mode="RGB")
+    buf = BytesIO()
+    pil_img.save(buf, format="PNG")
+    data = buf.getvalue()
+    mime = "image/png"
+    if len(data) > 8 * 1024 * 1024:
+        buf = BytesIO()
+        pil_img.convert("RGB").save(buf, format="JPEG", quality=92)
+        data = buf.getvalue()
+        mime = "image/jpeg"
+    return {
+        "inlineData": {
+            "mimeType": mime,
+            "data": base64.b64encode(data).decode("ascii"),
+        }
+    }
+
+
+def _extract_direct_response(payload):
+    candidates = payload.get("candidates") or []
+    if not candidates:
+        feedback = payload.get("promptFeedback") or {}
+        reason = feedback.get("blockReason")
+        if reason:
+            msg = feedback.get("blockReasonMessage") or ""
+            raise ValueError(f"Gemini API blocked the request. Reason: {reason} ({msg})")
+        raise ValueError("Gemini API returned no response candidates.")
+    texts = []
+    for candidate in candidates:
+        content = candidate.get("content") or {}
+        for part in content.get("parts") or []:
+            if part.get("thought") is True:
+                continue
+            text = part.get("text")
+            if text:
+                texts.append(text)
+    usage = payload.get("usageMetadata") or {}
+    total_tokens = usage.get("totalTokenCount")
+    if total_tokens is None:
+        parts_tokens = [
+            usage.get("promptTokenCount"),
+            usage.get("candidatesTokenCount"),
+            usage.get("thoughtsTokenCount"),
+        ]
+        if any(v is not None for v in parts_tokens):
+            total_tokens = sum(int(v) for v in parts_tokens if v is not None)
+    else:
+        total_tokens = int(total_tokens)
+    return "\n".join(texts), total_tokens
+
+
+async def _call_gemini_api_direct(api_key, model_id, prompt, images, thinking_level, max_output_tokens, seed):
+    parts = [{"text": prompt}]
+    for image in images:
+        parts.append(_encode_image_part(image))
+    gen_config = {"maxOutputTokens": int(max_output_tokens)}
+    if int(seed) > 0:
+        gen_config["seed"] = int(seed)
+    if thinking_level and str(thinking_level).upper() != "DEFAULT":
+        gen_config["thinkingConfig"] = {"thinkingLevel": str(thinking_level).upper()}
+    body = {
+        "contents": [{"role": "user", "parts": parts}],
+        "generationConfig": gen_config,
+    }
+    url = f"{GEMINI_API_BASE_URL}/{model_id}:generateContent"
+    headers = {
+        "Content-Type": "application/json",
+        "x-goog-api-key": api_key,
+    }
+    timeout = aiohttp.ClientTimeout(total=180)
+    async with aiohttp.ClientSession(timeout=timeout) as session:
+        async with session.post(url, headers=headers, json=body) as resp:
+            try:
+                data = await resp.json(content_type=None)
+            except Exception:
+                raw_text = await resp.text()
+                data = {"error": {"message": raw_text[:400]}}
+            if resp.status >= 400:
+                err = data.get("error") if isinstance(data, dict) else None
+                if isinstance(err, dict):
+                    status = err.get("status") or resp.status
+                    message = err.get("message") or str(data)[:400]
+                else:
+                    status = resp.status
+                    message = str(data)[:400]
+                raise RuntimeError(f"Google Gemini API error ({status}) for model '{model_id}': {message}")
+    return _extract_direct_response(data)
 
 
 def _check_schedule(hidden, count, loop_all):
@@ -157,6 +308,167 @@ class H3GeminiFLFPair(io.ComfyNode):
         return io.NodeOutput(_PairResult(result.result[0], get_executing_context().prompt_id, credits))
 
 
+class H3GeminiFLFBatchAPI(io.ComfyNode):
+    """Direct Google AI Studio API-key version of H3 Google Gemini FLF Batch (uses your own GEMINI_API_KEY)."""
+
+    @classmethod
+    def define_schema(cls):
+        models = [
+            io.DynamicCombo.Option(label, [
+                io.Combo.Input(
+                    "thinking_level",
+                    options=levels,
+                    default="LOW",
+                    display_name="thinking level",
+                    tooltip="How hard the model reasons internally before answering. LOW is fastest and uses fewer tokens.",
+                ),
+            ])
+            for label, (_, levels) in GEMINI_DIRECT_MODELS.items()
+        ]
+        models.append(
+            io.DynamicCombo.Option("Custom model", [
+                io.String.Input(
+                    "custom_model_id",
+                    default="gemini-3.8-flash",
+                    display_name="model ID",
+                    tooltip="Exact Google AI Studio model ID (e.g. gemini-3.8-flash, gemini-3.1-pro-preview).",
+                ),
+                io.Combo.Input(
+                    "thinking_level",
+                    options=["DEFAULT", "MINIMAL", "LOW", "MEDIUM", "HIGH"],
+                    default="LOW",
+                    display_name="thinking level",
+                    tooltip="Reasoning effort. Choose DEFAULT to omit thinkingConfig for models that do not support thinkingLevel.",
+                ),
+            ])
+        )
+        return io.Schema(
+            node_id="H3ExperimentsGeminiFLFBatchAPI",
+            display_name="H3 Google Gemini FLF Batch (API Key)",
+            category="MiniMax H3 Experiments/continuation",
+            search_aliases=[
+                "gemini api key",
+                "gemini flf batch api",
+                "google ai studio batch",
+                "h3 gemini api",
+            ],
+            description=(
+                "Drop cycles from H3 FLF Continuation Schedule to wire the images and motion prompts. "
+                "Calls Google AI Studio directly using your GEMINI_API_KEY env var (or user/h3_gemini_api_key.txt) "
+                "instead of ComfyUI credits, with no Comfy.org sign-in required. Caches each pair independently."
+            ),
+            inputs=[
+                io.DynamicCombo.Input("model", options=models),
+                io.Int.Input("max_output_tokens", default=32768, min=16, max=65536,
+                             display_name="max output tokens"),
+                io.Int.Input("seed", default=1255905778, min=1, max=2147483647,
+                             control_after_generate=io.ControlAfterGenerate.fixed,
+                             tooltip="Same seed for every pair. Gemini responses may still vary."),
+                io.DynamicCombo.Input("image_count", display_name="number of images", options=[
+                    io.DynamicCombo.Option(str(n), [
+                        flf_image_inputs(n),
+                        io.Boolean.Input("loop_all", default=False, display_name="loop all",
+                                         tooltip="Include one more request for the last image to the first."),
+                    ]) for n in range(2, MAX_IMAGES + 1)
+                ]),
+                io.String.Input("shared_prompt", default="", multiline=True, display_name="shared prompt",
+                                tooltip="One instruction for all image pairs. Connect Prompt Selector or type it here."),
+            ],
+            outputs=_prompt_outputs(),
+            hidden=[io.Hidden.unique_id, io.Hidden.prompt, io.Hidden.dynprompt],
+            enable_expand=True,
+            is_api_node=False,
+        )
+
+    @classmethod
+    def execute(cls, model, max_output_tokens, seed, image_count, shared_prompt):
+        count = int(image_count["image_count"])
+        loop_all = image_count["loop_all"]
+        _check_schedule(cls.hidden, count, loop_all)
+        if not shared_prompt.strip():
+            raise ValueError("Enter a shared prompt or connect Prompt Selector before running Gemini.")
+        # Preflight key check before queuing any pair nodes.
+        resolve_gemini_api_key()
+
+        selected_model = model["model"]
+        if selected_model == "Custom model":
+            model_id = (model.get("custom_model_id") or "").strip()
+            if not model_id:
+                raise ValueError("Enter a Google AI Studio model ID when Custom model is selected.")
+        else:
+            model_id = GEMINI_DIRECT_MODELS[selected_model][0]
+
+        graph = GraphBuilder()
+        inputs = cls.hidden.dynprompt.get_node(cls.hidden.unique_id)["inputs"]
+        images = []
+        for index in range(1, count + 1):
+            image = image_count["images"].get(f"image_{index}")
+            if image is None or not len(image):
+                raise ValueError(f"Connect image {index} before running Gemini.")
+            link = inputs[f"image_count.images.image_{index}"]
+            if len(image) > 1:
+                link = graph.node("ImageFromBatch", id=f"still_{index}",
+                                  image=link, batch_index=0, length=1).out(0)
+            images.append(link)
+
+        cycles = count if loop_all else count - 1
+        results = graph.node("H3ExperimentsGeminiFLFResults", id="results", image_count=count,
+                             run_id=get_executing_context().prompt_id)
+        for index in range(cycles):
+            following = (index + 1) % count
+            pair = graph.node("H3ExperimentsGeminiFLFPairAPI", id=f"pair_{index + 1}_{following + 1}", **{
+                "model_id": model_id,
+                "prompt": shared_prompt,
+                "image_1": images[index],
+                "image_2": images[following],
+                "thinking_level": model["thinking_level"],
+                "max_output_tokens": max_output_tokens,
+                "seed": seed,
+            })
+            results.set_input(f"prompts.pair_{index + 1}", pair.out(0))
+        return io.NodeOutput(*(results.out(i) for i in range(cycles)),
+                             *([""] * (MAX_IMAGES - cycles)), expand=graph.finalize())
+
+
+class H3GeminiFLFPairAPI(io.ComfyNode):
+    """Single-pair direct Google AI Studio Gemini call, cached independently by ComfyUI."""
+
+    @classmethod
+    def define_schema(cls):
+        return io.Schema(
+            node_id="H3ExperimentsGeminiFLFPairAPI",
+            display_name="H3 Gemini FLF Pair API (Internal)",
+            category="MiniMax H3 Experiments/internal",
+            is_dev_only=True,
+            inputs=[
+                io.String.Input("model_id"),
+                io.String.Input("prompt"),
+                io.Image.Input("image_1"),
+                io.Image.Input("image_2"),
+                io.String.Input("thinking_level", default="LOW"),
+                io.Int.Input("max_output_tokens", default=32768, min=16, max=65536),
+                io.Int.Input("seed", default=1255905778, min=0, max=2147483647),
+            ],
+            outputs=[PairResult.Output()],
+        )
+
+    @classmethod
+    async def execute(cls, model_id, prompt, image_1, image_2, thinking_level, max_output_tokens, seed):
+        api_key = resolve_gemini_api_key()
+        text, tokens = await _call_gemini_api_direct(
+            api_key=api_key,
+            model_id=model_id,
+            prompt=prompt,
+            images=[image_1, image_2],
+            thinking_level=thinking_level,
+            max_output_tokens=max_output_tokens,
+            seed=seed,
+        )
+        return io.NodeOutput(
+            _PairResult(text, get_executing_context().prompt_id, credits=None, tokens=tokens, billing="api_key")
+        )
+
+
 class H3GeminiFLFResults(io.ComfyNode):
     """Request one lazy link at a time so a failure stops later paid requests."""
 
@@ -190,9 +502,23 @@ class H3GeminiFLFResults(io.ComfyNode):
     @classmethod
     def execute(cls, image_count, run_id, prompts):
         pairs = [prompts[f"pair_{i + 1}"] for i in range(len(prompts))]
-        charges = [pair.credits for pair in pairs if pair.prompt_id == run_id]
-        total = None if None in charges else sum(Decimal(str(charge)) for charge in charges)
-        status = {"cached": len(pairs) - len(charges), "generated": len(charges),
-                  "credits": None if total is None else f"{total:.2f}"}
+        generated_pairs = [pair for pair in pairs if pair.prompt_id == run_id]
+        if any(pair.billing == "api_key" for pair in pairs):
+            token_counts = [pair.tokens for pair in generated_pairs]
+            total_tokens = None if None in token_counts else sum(token_counts)
+            status = {
+                "cached": len(pairs) - len(generated_pairs),
+                "generated": len(generated_pairs),
+                "tokens": total_tokens,
+                "billing": "api_key",
+            }
+        else:
+            charges = [pair.credits for pair in generated_pairs]
+            total = None if None in charges else sum(Decimal(str(charge)) for charge in charges)
+            status = {
+                "cached": len(pairs) - len(generated_pairs),
+                "generated": len(generated_pairs),
+                "credits": None if total is None else f"{total:.2f}",
+            }
         return io.NodeOutput(*(pair.text for pair in pairs), *([""] * (MAX_IMAGES - len(pairs))),
                              ui={"h3_gemini_status": [status]})

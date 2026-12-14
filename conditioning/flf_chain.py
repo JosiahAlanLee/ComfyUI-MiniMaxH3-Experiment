@@ -81,7 +81,7 @@ def _bypassed_gemini_prompt_slots(hidden):
             if name != "loop_prompt" and not name.startswith("image_count.prompt_"):
                 continue
             src = nodes.get(link_origin.get(lid))
-            if src and src.get("type") == "H3ExperimentsGeminiFLFBatch" and src.get("mode", 0) in (2, 4):
+            if src and src.get("type") in ("H3ExperimentsGeminiFLFBatch", "H3ExperimentsGeminiFLFBatchAPI") and src.get("mode", 0) in (2, 4):
                 ignored.add(name)
         return ignored
     return set()

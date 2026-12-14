@@ -416,3 +416,57 @@ test("manual disconnect of prompt_1 while active still detaches cleanly without 
     await flush();
     assert.equal(schedule.getInputLink(schedule.findInputSlot("image_count.prompt_1")), null);
 });
+
+test("H3ExperimentsGeminiFLFBatchAPI shares FLF sync, bypass auto-disconnect, and token status footer", async () => {
+    extension.setup();
+    const graph = new MockGraph();
+    app.graph = graph;
+    const schedule = makeSchedule(graph, 410, 3, true);
+    const batch = new MockNode(420, "H3ExperimentsGeminiFLFBatchAPI");
+    batch.widgets.push(
+        makeWidget("image_count", "3"),
+        makeWidget("image_count.loop_all", true),
+        makeWidget("shared_prompt", ""),
+    );
+    for (let i = 1; i <= 3; i++) batch.addInput(`image_count.images.image_${i}`, "IMAGE");
+    batch.addInput("shared_prompt", "STRING");
+    for (let i = 1; i <= 3; i++) batch.addOutput(`prompt_${i}`, "STRING");
+    graph.add(batch);
+    extension.nodeCreated(batch);
+
+    batch.onConnectInput(batch.findInputSlot("cycles"), "INT", schedule.outputs[2], schedule, 2);
+    await flush();
+    assert.deepEqual(promptLinks(schedule), [
+        ["image_count.prompt_1", 420],
+        ["image_count.prompt_2", 420],
+        ["loop_prompt", 420],
+    ]);
+
+    // Bypass disconnects prompts; unbypass reconnects them.
+    batch.mode = 4;
+    await flush();
+    assert.deepEqual(promptLinks(schedule), [
+        ["image_count.prompt_1", null],
+        ["image_count.prompt_2", null],
+        ["loop_prompt", null],
+    ]);
+    batch.mode = 0;
+    await flush();
+    assert.deepEqual(promptLinks(schedule), [
+        ["image_count.prompt_1", 420],
+        ["image_count.prompt_2", 420],
+        ["loop_prompt", 420],
+    ]);
+
+    // Executed and execution_cached events format API-key token totals instead of Comfy credits.
+    listeners.get("executed")({
+        detail: {
+            display_node: 420,
+            output: { h3_gemini_status: [{ cached: 1, generated: 2, tokens: 12480, billing: "api_key" }] },
+        },
+    });
+    assert.match(batch.h3GeminiStatus, /1 cached · 2 generated · 12,?480 tokens \(API key\)/);
+
+    listeners.get("execution_cached")({ detail: { nodes: [420] } });
+    assert.equal(batch.h3GeminiStatus, "3 cached · 0 generated · 0 tokens (API key)");
+});

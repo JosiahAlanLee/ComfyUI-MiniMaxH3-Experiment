@@ -2,6 +2,9 @@ import { app } from "../../scripts/app.js";
 import { api } from "../../scripts/api.js";
 
 const BATCH = "H3ExperimentsGeminiFLFBatch";
+const BATCH_API = "H3ExperimentsGeminiFLFBatchAPI";
+const isBatchType = type => type === BATCH || type === BATCH_API;
+const isBatchNode = node => isBatchType(node?.comfyClass) || isBatchType(node?.type);
 const FLF = "H3ExperimentsFLFContinuationSchedule";
 const imageName = i => `image_count.images.image_${i}`;
 const promptName = i => `image_count.prompt_${i}`;
@@ -12,7 +15,7 @@ const widget = (node, name) => node.widgets.find(w => w.name === name);
 function batchById(id) {
     if (id == null) return;
     const node = app.graph?.getNodeById(id);
-    if (node?.comfyClass === BATCH) return node;
+    if (isBatchNode(node)) return node;
 }
 
 function showStatus(batch, status) {
@@ -143,9 +146,9 @@ function scheduleBatch(schedule) {
     if (!schedule.graph) return;
     const link = source(schedule, promptName(1));
     const wired = link && schedule.graph.getNodeById(link.origin_id);
-    if (wired?.type === BATCH && wired.properties.h3_flf_sync) return wired;
+    if (isBatchNode(wired) && wired.properties.h3_flf_sync) return wired;
     const nodes = schedule.graph._nodes ?? schedule.graph.nodes ?? [];
-    return nodes.find(node => node.type === BATCH &&
+    return nodes.find(node => isBatchNode(node) &&
         node.properties?.h3_flf_sync &&
         node.properties?.h3_flf_paused &&
         String(node.properties?.h3_flf_schedule_id) === String(schedule.id));
@@ -229,9 +232,13 @@ function attach(batch, schedule) {
     if (old && old !== schedule) disconnectPrompts(batch, old);
     const previous = source(schedule, promptName(1));
     const gemini = previous && schedule.graph.getNodeById(previous.origin_id);
-    if (gemini?.type === "GeminiNodeV3" && !source(batch, "shared_prompt") &&
-        !widget(batch, "shared_prompt").value && source(gemini, "model.prompt")) {
-        mirror(gemini, "model.prompt", batch, "shared_prompt");
+    if (!source(batch, "shared_prompt") && !widget(batch, "shared_prompt").value) {
+        if (gemini?.type === "GeminiNodeV3" && source(gemini, "model.prompt")) {
+            mirror(gemini, "model.prompt", batch, "shared_prompt");
+        } else if (isBatchNode(gemini) && gemini !== batch) {
+            if (source(gemini, "shared_prompt")) mirror(gemini, "shared_prompt", batch, "shared_prompt");
+            else if (widget(gemini, "shared_prompt")?.value) widget(batch, "shared_prompt").value = widget(gemini, "shared_prompt").value;
+        }
     }
     const shared = widget(schedule, "shared_prompt");
     if (shared.value && !isInactive(batch)) {
@@ -343,19 +350,25 @@ app.registerExtension({
             if (!status) return;
             const batch = batchById(detail.display_node);
             if (!batch) return;
-            const cost = status.credits == null ? "credits unavailable" : `${status.credits} credits`;
-            showStatus(batch, `${status.cached} cached · ${status.generated} generated · ${cost}`);
+            const usage = status.billing === "api_key"
+                ? `${status.tokens == null ? "tokens unavailable" : `${Number(status.tokens).toLocaleString()} tokens`} (API key)`
+                : (status.credits == null ? "credits unavailable" : `${status.credits} credits`);
+            showStatus(batch, `${status.cached} cached · ${status.generated} generated · ${usage}`);
         });
         // A full cache hit skips expansion, including the internal results node.
         api.addEventListener("execution_cached", ({ detail }) => {
             for (const id of detail.nodes) {
                 const batch = batchById(id);
-                if (batch) showStatus(batch, `${batch.outputs.length} cached · 0 generated · 0.00 credits`);
+                if (!batch) continue;
+                const suffix = (batch.comfyClass === BATCH_API || batch.type === BATCH_API)
+                    ? "0 tokens (API key)"
+                    : "0.00 credits";
+                showStatus(batch, `${batch.outputs.length} cached · 0 generated · ${suffix}`);
             }
         });
     },
     nodeCreated(node) {
-        if (node.comfyClass === BATCH) setupBatch(node);
+        if (isBatchType(node.comfyClass)) setupBatch(node);
         if (node.comfyClass === FLF) watchSchedule(node);
     },
 });

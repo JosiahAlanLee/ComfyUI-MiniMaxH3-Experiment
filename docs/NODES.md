@@ -482,6 +482,24 @@ example **6 cached · 2 generated · 7.69 credits**. A fully cached run costs
 0.00 credits. If ComfyUI omits a charge for any new request, the footer
 shows **credits unavailable**. The status stays out of saved workflows.
 
+## H3 Google Gemini FLF Batch (API Key)
+
+Find it under **MiniMax H3 Experiments / continuation** (`H3ExperimentsGeminiFLFBatchAPI`).
+Identical FLF sync, independent per-pair caching, sequential lazy execution,
+and bypass/mute auto-disconnect UX as **H3 Google Gemini FLF Batch**, but calls
+Google AI Studio directly (`generativelanguage.googleapis.com`) using your own
+API key instead of ComfyUI credits — with no Comfy.org account sign-in gate.
+
+- **API key resolution (never stored inside workflows or metadata):**
+  1. `GEMINI_API_KEY` environment variable (recommended).
+  2. `GOOGLE_API_KEY` environment variable.
+  3. `ComfyUI/user/h3_gemini_api_key.txt` (gitignored; raw key or `GEMINI_API_KEY=...` line).
+- Supports all Gemini 3 models (`Gemini 3.8 Flash`, `Gemini 3.7 Flash`,
+  `Gemini 3.5 Flash`, `Gemini 3.1 Pro`, `Gemini 3.1 Flash-Lite`) plus a
+  **Custom model** option for any arbitrary Google AI Studio model ID.
+- Footer shows per-run cached/generated pair counts and total token usage
+  (e.g. **6 cached · 2 generated · 12,480 tokens (API key)**).
+
 ## H3 FLF Continuation Schedule (Beta)
 
 Choose **number of images**: N image inputs produce N-1 motion prompt boxes
