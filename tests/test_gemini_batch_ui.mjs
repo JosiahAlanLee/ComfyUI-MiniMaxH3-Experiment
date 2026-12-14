@@ -96,8 +96,9 @@ class MockNode {
         return this.inputs.findIndex(slot => slot.name === name);
     }
     getInputLink(slot) {
+        if (!this.graph) throw new Error("NullGraphError");
         const lid = this.inputs[slot]?.link;
-        return lid != null ? this.graph?.links.get(lid) ?? null : null;
+        return lid != null ? this.graph.links.get(lid) ?? null : null;
     }
     getOutputNodes(slot) {
         const out = this.outputs[slot];
@@ -469,4 +470,33 @@ test("H3ExperimentsGeminiFLFBatchAPI shares FLF sync, bypass auto-disconnect, an
 
     listeners.get("execution_cached")({ detail: { nodes: [420] } });
     assert.equal(batch.h3GeminiStatus, "3 cached · 0 generated · 0 tokens (API key)");
+});
+
+test("newly created batch node shrinks from 100-output initial height before graph.add", () => {
+    for (const type of ["H3ExperimentsGeminiFLFBatch", "H3ExperimentsGeminiFLFBatchAPI"]) {
+        const batch = new MockNode(500, type);
+        batch.size = [400, 2236];
+        batch.widgets.push(
+            makeWidget("image_count", "2"),
+            makeWidget("image_count.loop_all", false),
+            makeWidget("shared_prompt", ""),
+        );
+        batch.addInput("image_count.images.image_1", "IMAGE");
+        batch.addInput("image_count.images.image_2", "IMAGE");
+        batch.addInput("shared_prompt", "STRING");
+        for (let i = 1; i <= 100; i++) batch.addOutput(`prompt_${i}`, "STRING");
+        batch.computeSize = function () {
+            const promptHeight = this.widgets.find(w => w.name === "shared_prompt")?.computeLayoutSize?.().minHeight ?? 100;
+            const rowsHeight = this.widgets.find(w => w.name === "h3_gemini_pairs")?.computeSize?.()[1] ?? 0;
+            return [300, 218 + promptHeight + rowsHeight];
+        };
+
+        // Real ComfyUI runs nodeCreated before graph.add(node), so batch.graph is null here.
+        assert.equal(batch.graph, null);
+        extension.nodeCreated(batch);
+
+        assert.equal(batch.outputs.length, 1);
+        assert.equal(batch.size[0], 400);
+        assert.equal(batch.size[1], 404);
+    }
 });

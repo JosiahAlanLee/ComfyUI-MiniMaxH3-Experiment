@@ -24,6 +24,7 @@ function showStatus(batch, status) {
 }
 
 function source(node, name) {
+    if (!node?.graph) return null;
     const slot = node.findInputSlot(name);
     return slot < 0 ? null : node.getInputLink(slot);
 }
