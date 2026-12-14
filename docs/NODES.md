@@ -648,10 +648,14 @@ with another **H3 Load Bridge Clip** and mute the first-pass save node.
 - **H3 Loop Closing Bridge** (`H3ExperimentsLoopClosingBridge`, under **MiniMax
   H3 Experiments / continuation**): optional inline conditioning node placed
   between `H3 FLF Continuation Schedule` (`positive`) and the guider/sampler to
-  add (or subtract) `extra_frames` on the final `loop_all` closing cycle on top
-  of the default full-latitude bridge (`length + context + 12`). Steps by `17`
-  frames (`5 + 17k` grid); arbitrary typed values snap to the nearest 17-frame
-  multiple and clamp to the minimum safe floor (`2 * context + 29`).
+  add or subtract `extra_frames` on the final cycle — works with both
+  `loop_all = True` (offsetting the default `length + context + 12` closing
+  bridge, floored at `2 * context + 29`) and `loop_all = False` (offsetting the
+  final transition window and shifting its destination image anchor to the new
+  end, floored at `context + 17` for multi-cycle chains or `22` for a single
+  cycle). Steps by `17` frames (`5 + 17k` grid); arbitrary typed values snap to
+  the nearest 17-frame multiple. Without this node (or at `0`), FLF defaults are
+  unchanged.
 
 ## H3 FLF Motion Continuity (Beta)
 

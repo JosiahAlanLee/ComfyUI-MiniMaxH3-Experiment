@@ -135,7 +135,7 @@ def blend_cycle_images(entries, cycle_entries, cycles, distribution, strength):
     return result, plans
 
 
-def prepare_prompt_blends(sources, cycles, window, context):
+def prepare_prompt_blends(sources, cycles, window, context, final_window=None):
     prepared = []
     for source in sources:
         schedule = source.get(SCHEDULE_KEY)
@@ -154,7 +154,8 @@ def prepare_prompt_blends(sources, cycles, window, context):
                 start = cycle * (window - context)
                 first_inset = 0 if skip_fourth and (entry + 1) % 4 == 0 else inset
                 last_inset = 0 if skip_fourth and (entry + 2) % 4 == 0 else inset
-                positions = (start + context - 1 - first_inset if cycle else 0, start + window - 1 - last_inset)
+                cycle_end_window = final_window if (final_window is not None and cycle == cycles - 1) else window
+                positions = (start + context - 1 - first_inset if cycle else 0, start + cycle_end_window - 1 - last_inset)
                 anchors = [{**anchor, "resolved_frame_index": position}
                            for anchor, position in zip(metadata["minimax_keyframes"], positions)]
                 if cycle and not schedule.get("reanchor_junction", True):

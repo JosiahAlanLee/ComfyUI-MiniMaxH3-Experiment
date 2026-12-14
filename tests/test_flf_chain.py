@@ -465,7 +465,7 @@ class FLFChainTests(unittest.TestCase):
         self.assertEqual(len(plain_out), 1)
         self.assertNotIn(SCHEDULE_KEY, plain_out[0][1])
 
-        # Verify loop_closing_window math and floor clamping to 2*context + 29.
+        # Verify loop_closing_window and final_cycle_window math (loop and non-loop) + floor clamping.
         self.assertEqual(c.loop_closing_window(56, 22), 90)
         self.assertEqual(c.loop_closing_window(56, 22, extra_frames=17), 107)
         self.assertEqual(c.loop_closing_window(56, 22, extra_frames=34), 124)
@@ -473,6 +473,34 @@ class FLFChainTests(unittest.TestCase):
         self.assertEqual(c.loop_closing_window(56, 22, extra_frames=-510), 73)
         self.assertEqual(c.loop_closing_window(73, 22, extra_frames=17), 124)
         self.assertEqual(c.loop_closing_window(90, 39, extra_frames=-510), 107)
+
+        # Non-loop final_cycle_window: 0 preserves window untouched, +/-17 extends or shortens safely.
+        self.assertEqual(c.final_cycle_window(56, 22, loop_all=False, extra_frames=0), 56)
+        self.assertEqual(c.final_cycle_window(56, 22, loop_all=False, extra_frames=17), 73)
+        self.assertEqual(c.final_cycle_window(56, 22, loop_all=False, extra_frames=34), 90)
+        self.assertEqual(c.final_cycle_window(56, 22, loop_all=False, extra_frames=-17), 39)
+        self.assertEqual(c.final_cycle_window(56, 22, loop_all=False, extra_frames=-510), 39)
+        self.assertEqual(c.final_cycle_window(56, 22, loop_all=False, extra_frames=-510, has_history=False), 22)
+
+        # Non-loop prepare_prompt_blends moves only the final cycle's destination anchor to start + final_window - 1.
+        non_loop_pos, _, _ = H3FLFContinuationSchedule.execute(
+            self.clip, self.vae, 96, 64, 56, fields, loop_all=False
+        ).result
+        prepared_default = prepare_prompt_blends([non_loop_pos[0][1]], 2, 56, 22)
+        prepared_ext = prepare_prompt_blends([non_loop_pos[0][1]], 2, 56, 22, final_window=90)
+        prepared_short = prepare_prompt_blends([non_loop_pos[0][1]], 2, 56, 22, final_window=39)
+        self.assertEqual(
+            [kf["resolved_frame_index"] for kf in prepared_default[0][SCHEDULE_KEY]["cycle_entries"][1][1]["minimax_keyframes"]],
+            [55, 89],
+        )
+        self.assertEqual(
+            [kf["resolved_frame_index"] for kf in prepared_ext[0][SCHEDULE_KEY]["cycle_entries"][1][1]["minimax_keyframes"]],
+            [55, 123],
+        )
+        self.assertEqual(
+            [kf["resolved_frame_index"] for kf in prepared_short[0][SCHEDULE_KEY]["cycle_entries"][1][1]["minimax_keyframes"]],
+            [55, 72],
+        )
 
 
 if __name__ == "__main__":

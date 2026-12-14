@@ -30,6 +30,7 @@ from .continuation import (
     ContinuationPreparation,
     audio_tick,
     av_streams,
+    final_cycle_window,
     frame_count,
     loop_closing_window,
     offset_positions,
@@ -1031,11 +1032,16 @@ class H3FlowContinuationSampler:
             raise ValueError("Loop all needs at least two cycles. Connect the FLF chain's cycles output.")
         if state and state.get("loop_closed") and cycles > completed:
             raise ValueError("This loop checkpoint is already closed.")
+        if state and state.get("final_window_frames") is not None and cycles > completed:
+            raise ValueError("This checkpoint already ended with a resized final cycle. Resume from a checkpoint before the final cycle to extend it.")
 
-        closing_extra = schedule_closing_extra_frames(original_sources) if loop_all else 0
-        closing_window = loop_closing_window(window, context, extra_frames=closing_extra) if loop_all else window
+        final_extra = schedule_closing_extra_frames(original_sources)
+        final_has_history = (cycles > 1) or (state is not None)
+        final_window = final_cycle_window(
+            window, context, loop_all=loop_all, extra_frames=final_extra, has_history=final_has_history
+        )
         if cycles > completed:
-            original_sources = prepare_prompt_blends(original_sources, cycles, window, context)
+            original_sources = prepare_prompt_blends(original_sources, cycles, window, context, final_window=final_window)
         scheduled = any(source.get(SCHEDULE_KEY) for source in original_sources)
         if external_seed_history and scheduled:
             raise ValueError("Use resume_state rather than previous_latent when continuing a multi-cycle schedule.")
@@ -1065,13 +1071,13 @@ class H3FlowContinuationSampler:
         if song_audio is not None and cycles > completed:
             first_start_frame = (state["frames"] - context) if state is not None else 0
             if external_seed_history:
-                total_end_frame = state["frames"] + cycles * (window - context)
-            elif loop_all and cycles > 1:
-                # Encode through the full closing window (clamped to track length) so song audio can seed and crossfade the closing bridge.
+                total_end_frame = state["frames"] + max(0, cycles - 1) * (window - context) + (final_window - context)
+            elif cycles > 1:
+                # Encode through the full final window (loop or non-loop) so song audio covers any extended ending.
                 last_start_frame = window + (cycles - 2) * (window - context) - context
-                total_end_frame = last_start_frame + closing_window
+                total_end_frame = last_start_frame + final_window
             else:
-                total_end_frame = window + (cycles - 1) * (window - context)
+                total_end_frame = final_window
             first_tick = audio_tick(first_start_frame)
             last_tick = audio_tick(total_end_frame)
             song_latent, song_origin_tick, song_end_tick = encode_song_span_chunked(
@@ -1085,12 +1091,17 @@ class H3FlowContinuationSampler:
             "Per-token Diffusion-Forcing ODE (no KSamplerX0Inpaint output averaging).",
         ]
         if loop_all:
-            free_mid = closing_window - 2 * context
+            free_mid = final_window - 2 * context
             base_closing = loop_closing_window(window, context)
-            delta = closing_window - base_closing
+            delta = final_window - base_closing
             delta_note = f"; {delta:+d}f extra" if delta else ""
             report.append(
-                f"Closing loop window: {closing_window}f ({context}f carry + {free_mid}f free + {context}f opening{delta_note})."
+                f"Closing loop window: {final_window}f ({context}f carry + {free_mid}f free + {context}f opening{delta_note})."
+            )
+        elif final_window != window:
+            delta = final_window - window
+            report.append(
+                f"Final cycle window: {final_window}f ({delta:+d}f extra from {window}f)."
             )
         if song_audio is not None:
             if song_latent is not None:
@@ -1111,27 +1122,28 @@ class H3FlowContinuationSampler:
         current_guider.model_patcher.model_options = comfy.model_patcher.create_model_options_clone(guider.model_options)
         current_guider.model_options = current_guider.model_patcher.model_options
 
-        with ContinuationPreparation(current_guider.model_patcher, video, audio, max(window, closing_window), cache_text=cache_text) as preparation:
+        with ContinuationPreparation(current_guider.model_patcher, video, audio, max(window, final_window), cache_text=cache_text) as preparation:
             for index in range(completed, cycles):
                 comfy.model_management.throw_exception_if_processing_interrupted()
                 started = perf_counter()
                 has_history = state is not None
                 start = state["frames"] - context if has_history else 0
-                closing = loop_all and index == cycles - 1
-                cycle_window = closing_window if closing else window
+                is_final = index == cycles - 1
+                closing = loop_all and is_final
+                cycle_window = final_window if is_final else window
 
                 plan = None
                 suffix_plan = None
+                if cycle_window != window:
+                    cycle_template = {"samples": comfy.nested_tensor.NestedTensor((
+                        video.new_zeros((*video.shape[:2], video_latent_t(cycle_window), *video.shape[3:])),
+                        audio.new_zeros((*audio.shape[:-1], audio_tick(cycle_window))),
+                    ))}
+                else:
+                    cycle_template = latent_image
                 if has_history:
-                    if closing:
-                        loop_template = {"samples": comfy.nested_tensor.NestedTensor((
-                            video.new_zeros((*video.shape[:2], video_latent_t(cycle_window), *video.shape[3:])),
-                            audio,
-                        ))}
-                    else:
-                        loop_template = latent_image
                     target, plan = build_flow_prefix_target(
-                        loop_template,
+                        cycle_template,
                         state["latent"],
                         start,
                         cycle_window,
@@ -1154,7 +1166,7 @@ class H3FlowContinuationSampler:
                             audio_ramp_mode=audio_ramp_mode,
                         )
                 else:
-                    target = latent_image
+                    target = cycle_template
 
                 if song_latent is not None:
                     target = apply_song_audio_to_target(
@@ -1288,6 +1300,8 @@ class H3FlowContinuationSampler:
                     new_state["initial_frames"] = state["initial_frames"]
                 if closing:
                     new_state.update(loop_closed=True, loop_window_frames=cycle_window, loop_trim_frames=context)
+                elif is_final and cycle_window != window:
+                    new_state["final_window_frames"] = cycle_window
                 state = new_state
 
                 if not external_seed_history:

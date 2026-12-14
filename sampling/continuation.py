@@ -37,6 +37,17 @@ def loop_closing_window(window, context, extra_frames=0):
     return max(min_window, base_window + snapped_extra)
 
 
+def final_cycle_window(window, context, *, loop_all=False, extra_frames=0, has_history=True):
+    """Phase-aligned (5 + 17k) window for the final cycle (loop_all or non-loop), with optional 17f-snapped extra frames."""
+    if loop_all:
+        return loop_closing_window(window, context, extra_frames=extra_frames)
+    snapped_extra = round(int(extra_frames) / 17) * 17
+    if snapped_extra == 0:
+        return int(window)
+    min_window = int(context) + 17 if has_history else min(int(window), 22)
+    return max(min_window, int(window) + snapped_extra)
+
+
 def schedule_closing_extra_frames(sources):
     for source in sources:
         schedule = source.get(SCHEDULE_KEY)
@@ -358,6 +369,8 @@ def validate_state(state):
         expected += state["loop_window_frames"] - state["window_frames"]
         if state["loop_trim_frames"] != state["context_frames"]:
             raise ValueError("H3 loop checkpoint has an invalid opening overlap.")
+    elif state.get("final_window_frames") is not None:
+        expected += state["final_window_frames"] - state["window_frames"]
     if state["completed_cycles"] < 1 or expected != state["frames"]:
         raise ValueError("H3 checkpoint cycle count does not match its saved timeline.")
 
@@ -477,11 +490,16 @@ class H3ContinuationSampler:
             raise ValueError("Loop all needs an opening cycle and a closing cycle. Connect the FLF chain's cycles output.")
         if state and state.get("loop_closed") and cycles > completed:
             raise ValueError("This loop checkpoint is already closed. Resume from a checkpoint before the closing cycle to extend it.")
-        # Phase-aligned (5 + 17k) closing window giving at least normal-cycle free latitude between carried and opening contexts.
-        closing_extra = schedule_closing_extra_frames(original_sources) if loop_all else 0
-        closing_window = loop_closing_window(window, context, extra_frames=closing_extra) if loop_all else window
+        if state and state.get("final_window_frames") is not None and cycles > completed:
+            raise ValueError("This checkpoint already ended with a resized final cycle. Resume from a checkpoint before the final cycle to extend it.")
+        # Phase-aligned (5 + 17k) final window: full-latitude closing bridge for loop_all, plus optional extra_frames from H3 Loop Closing Bridge.
+        final_extra = schedule_closing_extra_frames(original_sources)
+        final_has_history = (cycles > 1) or (state is not None)
+        final_window = final_cycle_window(
+            window, context, loop_all=loop_all, extra_frames=final_extra, has_history=final_has_history
+        )
         if cycles > completed:
-            original_sources = prepare_prompt_blends(original_sources, cycles, window, context)
+            original_sources = prepare_prompt_blends(original_sources, cycles, window, context, final_window=final_window)
         scheduled = any(source.get(SCHEDULE_KEY) for source in original_sources)
         contexts = None
         if scheduled:
@@ -502,19 +520,27 @@ class H3ContinuationSampler:
         current_guider.model_patcher.model_options = comfy.model_patcher.create_model_options_clone(guider.model_options)
         current_guider.model_options = current_guider.model_patcher.model_options
         # The masked guider refines several distinct branches, including embedding-overlap pairs.
-        with ContinuationPreparation(current_guider.model_patcher, video, audio, max(window, closing_window), cache_text=not masked) as preparation:
+        with ContinuationPreparation(current_guider.model_patcher, video, audio, max(window, final_window), cache_text=not masked) as preparation:
             for index in range(completed, cycles):
                 comfy.model_management.throw_exception_if_processing_interrupted()
                 started = perf_counter()
                 start = state["frames"] - context if state else 0
-                closing = loop_all and index == cycles - 1
-                cycle_window = closing_window if closing else window
+                is_final = index == cycles - 1
+                closing = loop_all and is_final
+                cycle_window = final_window if is_final else window
+                if cycle_window != window:
+                    cycle_template = {"samples": comfy.nested_tensor.NestedTensor((
+                        video.new_zeros((*video.shape[:2], video_latent_t(cycle_window), *video.shape[3:])),
+                        audio.new_zeros((*audio.shape[:-1], audio_tick(cycle_window))),
+                    ))}
+                else:
+                    cycle_template = latent_image
                 if closing:
                     target = loop_target(latent_image, state["latent"], start, cycle_window, context,
                                          tail_frames, 1., editable_tail_profile)
                 else:
-                    target = carry_prefix(latent_image, state["latent"], start, window, context,
-                                          tail_frames, 1., editable_tail_profile) if state else latent_image
+                    target = carry_prefix(cycle_template, state["latent"], start, cycle_window, context,
+                                          tail_frames, 1., editable_tail_profile) if state else cycle_template
                 prompt_choices = None
                 if scheduled:
                     metadata = (window_sources(sources, start, cycle_window, guider.mask_space, mask_playback) if start else
@@ -568,6 +594,8 @@ class H3ContinuationSampler:
                          "last_seed": current_noise.seed, "model_clock": "window_local"}
                 if closing:
                     state.update(loop_closed=True, loop_window_frames=cycle_window, loop_trim_frames=context)
+                elif is_final and cycle_window != window:
+                    state["final_window_frames"] = cycle_window
                 if tail_frames:
                     state.update(editable_tail_frames=tail_frames, editable_tail_strength=1.)
                     if editable_tail_profile != "flat":

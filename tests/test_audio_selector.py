@@ -82,6 +82,23 @@ class AudioSelectorTests(unittest.TestCase):
         self.assertEqual(f56_base, 306)
         self.assertEqual(f56_ext, 340)
 
+        # Non-loop @ 56f window, 22f context, 7 cycles -> default 56+6*34=260; +34 -> 294; -17 -> 243
+        _, nl_base, _, _, _ = self.node.select(
+            self.song, cycles=7, window_frames=56, context_frames=22,
+            start_time="0", loop_all=False, closing_extra_frames=0,
+        )
+        _, nl_ext, _, _, _ = self.node.select(
+            self.song, cycles=7, window_frames=56, context_frames=22,
+            start_time="0", loop_all=False, closing_extra_frames=34,
+        )
+        _, nl_short, _, _, _ = self.node.select(
+            self.song, cycles=7, window_frames=56, context_frames=22,
+            start_time="0", loop_all=False, closing_extra_frames=-17,
+        )
+        self.assertEqual(nl_base, 260)
+        self.assertEqual(nl_ext, 294)
+        self.assertEqual(nl_short, 243)
+
     def test_optional_end_time_cap_and_short_track_handling(self):
         # Cap at 10s when continuation wants 20.75s
         sliced, frames, secs, _, report = self.node.select(

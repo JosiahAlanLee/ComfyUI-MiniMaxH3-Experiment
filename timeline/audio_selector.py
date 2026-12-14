@@ -4,7 +4,7 @@ import re
 import torch
 
 from comfy_extras.nodes_minimax_h3 import FPS
-from ..sampling.continuation import av_streams, frame_count, loop_closing_window
+from ..sampling.continuation import av_streams, final_cycle_window, frame_count
 from ..sampling.flow_continuation import fit_flow_context
 
 
@@ -55,16 +55,20 @@ def continuation_total_frames(window_frames, cycles, context_frames, loop_all=Fa
     if cycles < 1:
         raise ValueError("cycles must be at least 1.")
     if cycles == 1 and not loop_all:
-        return window, min(int(context_frames), window)
+        final_window = final_cycle_window(
+            window, context_frames, loop_all=False, extra_frames=closing_extra_frames, has_history=False
+        )
+        return final_window, min(int(context_frames), final_window)
     context = fit_flow_context(context_frames, window)
     if loop_all:
         if cycles < 2:
             raise ValueError("loop_all requires at least 2 cycles.")
-        closing_window = loop_closing_window(window, context, extra_frames=closing_extra_frames)
+        closing_window = final_cycle_window(window, context, loop_all=True, extra_frames=closing_extra_frames)
         raw_frames = window + (cycles - 2) * (window - context) + (closing_window - context)
         # H3 Loop Output Trim removes the duplicate opening context, matching the non-repeated song span.
         return raw_frames - context, context
-    return window + (cycles - 1) * (window - context), context
+    final_window = final_cycle_window(window, context, loop_all=False, extra_frames=closing_extra_frames, has_history=True)
+    return window + (cycles - 2) * (window - context) + (final_window - context), context
 
 
 class H3ContinuationAudioSelector:

@@ -627,6 +627,52 @@ class FlowContinuationTests(unittest.TestCase):
         self.assertEqual(state2["frames"], 107)
         self.assertIn("Closing loop window: 73f (22f carry + 29f free + 22f opening; -17f extra).", report2)
 
+        # Non-loop (loop_all=False): default unchanged (90f), +34 extends final cycle (124f), -17 shortens (73f).
+        nl_cond = [self.unmasked_cond(0)]
+        nl_cond[0][1][SCHEDULE_KEY] = {
+            "distribution": "per_cycle",
+            "entries": [self.unmasked_cond(0), self.unmasked_cond(1)],
+            "frame_chain": False,
+            "loop_all": False,
+        }
+        g_nl0 = Guider_Basic(self.patcher.clone())
+        g_nl0.set_conds(nl_cond)
+        _, st_nl0, _ = self.node.sample(
+            self.noise, g_nl0, self.sigmas, self.latent(56),
+            cycles=2, context_frames=22, locked_frames=5, save_checkpoints=False,
+        )
+        self.assertEqual(st_nl0["frames"], 90)
+        self.assertNotIn("final_window_frames", st_nl0)
+
+        (nl_ext,) = H3LoopClosingBridge.execute(nl_cond, extra_frames=34).result
+        g_nl_ext = Guider_Basic(self.patcher.clone())
+        g_nl_ext.set_conds(nl_ext)
+        out_ext, st_nl_ext, rep_nl_ext = self.node.sample(
+            self.noise, g_nl_ext, self.sigmas, self.latent(56),
+            cycles=2, context_frames=22, locked_frames=5, save_checkpoints=False,
+        )
+        self.assertEqual(st_nl_ext["frames"], 124)
+        self.assertEqual(st_nl_ext["final_window_frames"], 90)
+        self.assertFalse(st_nl_ext.get("loop_closed", False))
+        self.assertIn("Final cycle window: 90f (+34f extra from 56f).", rep_nl_ext)
+        v_ext, a_ext = c.av_streams(out_ext)
+        self.assertEqual(c.frame_count(v_ext), 124)
+        self.assertEqual(a_ext.shape[-1], c.audio_tick(124))
+
+        (nl_short,) = H3LoopClosingBridge.execute(nl_cond, extra_frames=-17).result
+        g_nl_short = Guider_Basic(self.patcher.clone())
+        g_nl_short.set_conds(nl_short)
+        out_short, st_nl_short, rep_nl_short = self.node.sample(
+            self.noise, g_nl_short, self.sigmas, self.latent(56),
+            cycles=2, context_frames=22, locked_frames=5, save_checkpoints=False,
+        )
+        self.assertEqual(st_nl_short["frames"], 73)
+        self.assertEqual(st_nl_short["final_window_frames"], 39)
+        self.assertIn("Final cycle window: 39f (-17f extra from 56f).", rep_nl_short)
+        v_short, a_short = c.av_streams(out_short)
+        self.assertEqual(c.frame_count(v_short), 73)
+        self.assertEqual(a_short.shape[-1], c.audio_tick(73))
+
 
 if __name__ == "__main__":
     unittest.main()

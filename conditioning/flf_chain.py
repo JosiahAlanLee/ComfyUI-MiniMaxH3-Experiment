@@ -177,10 +177,12 @@ class H3LoopClosingBridge(io.ComfyNode):
                 "loop bridge",
             ],
             description=(
-                "Add or subtract frames on the final loop_all closing cycle relative to the default "
-                "full-latitude closing window (length + context + 12). Insert inline between "
-                "H3 FLF Continuation Schedule and the guider/sampler. Snaps to H3's 17-frame "
-                "temporal grid and clamps to the minimum safe bridge (2 * context + 29)."
+                "Add or subtract frames on the final cycle of an FLF continuation chain (works with both "
+                "loop_all on and loop_all off). With loop_all on, adjusts relative to the default "
+                "full-latitude closing bridge (length + context + 12); with loop_all off, adjusts the "
+                "final transition relative to length and moves the final image anchor to the new end. "
+                "Insert inline between H3 FLF Continuation Schedule and the guider/sampler. Snaps to "
+                "H3's 17-frame temporal grid and clamps to the minimum safe floor."
             ),
             inputs=[
                 io.Conditioning.Input("conditioning"),
@@ -192,9 +194,10 @@ class H3LoopClosingBridge(io.ComfyNode):
                     step=17,
                     display_name="extra frames",
                     tooltip=(
-                        "Extra frames added to (or subtracted from) the final loop_all closing cycle "
-                        "on top of the default full-latitude window. Steps by 17 frames for H3's "
-                        "5 + 17k grid; arbitrary typed values snap to the nearest 17-frame multiple."
+                        "Extra frames added to (or subtracted from) the final cycle. With loop_all on, "
+                        "offsets the default full-latitude closing bridge; with loop_all off, offsets the "
+                        "final transition window. Steps by 17 frames for H3's 5 + 17k grid; arbitrary typed "
+                        "values snap to the nearest 17-frame multiple."
                     ),
                 ),
             ],
