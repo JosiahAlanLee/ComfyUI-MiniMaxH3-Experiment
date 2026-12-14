@@ -1,4 +1,6 @@
 import asyncio
+from contextlib import asynccontextmanager
+import os
 from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock, Mock, patch
@@ -238,6 +240,7 @@ class GeminiBatchAPITests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.batch_api = harness.pack.NODE_CLASS_MAPPINGS["H3ExperimentsGeminiFLFBatchAPI"]
         self.mod = harness.pack.conditioning.gemini_batch
+        self.enterContext(patch.object(self.mod, "gemini_bws", None))
         self.enterContext(patch.dict(nodes.NODE_CLASS_MAPPINGS, {
             **harness.pack.NODE_CLASS_MAPPINGS, "TestStill": TestStill, "ImageFromBatch": ImageFromBatch,
         }))
@@ -274,7 +277,6 @@ class GeminiBatchAPITests(unittest.IsolatedAsyncioTestCase):
         return [values[0] for values in engine.caches.outputs.get_local("334").outputs]
 
     def test_schema_is_not_partner_api_node_and_resolves_keys(self):
-        import os
         import tempfile
         from pathlib import Path
 
@@ -330,11 +332,19 @@ class GeminiBatchAPITests(unittest.IsolatedAsyncioTestCase):
     async def test_api_key_batch_caching_token_status_and_custom_model(self):
         calls = []
 
-        async def fake_call(*, api_key, model_id, prompt, images, thinking_level, max_output_tokens, seed):
-            self.assertEqual(api_key, "AIzaUnitTestKey")
-            pair = tuple(int(t.item()) for t in images)
-            calls.append((model_id, thinking_level, pair))
-            return f"motion {pair[0]}->{pair[1]}", 500
+        @asynccontextmanager
+        async def post(url, *, headers, json, allow_redirects):
+            self.assertFalse(allow_redirects)
+            self.assertEqual(headers, {"x-goog-api-key": f"test-key-{len(calls)}"})
+            self.assertNotIn("test-key-", url + str(json))
+            pair = tuple(json["contents"][0]["parts"][1:])
+            config = json["generationConfig"].get("thinkingConfig", {})
+            calls.append((url, config.get("thinkingLevel"), pair))
+            text = f"motion {pair[0]}->{pair[1]}"
+            yield SimpleNamespace(status=200, json=AsyncMock(return_value={
+                "candidates": [{"content": {"parts": [{"text": text}]}}],
+                "usageMetadata": {"totalTokenCount": 500},
+            }))
 
         def summaries(engine):
             return [
@@ -346,14 +356,22 @@ class GeminiBatchAPITests(unittest.IsolatedAsyncioTestCase):
 
         graph = self.api_workflow(count=4, loop=True)
         engine = executor()
+        provider = Mock()
+        provider.configured.return_value = True
+        provider.get_gemini_api_key.side_effect = [f"test-key-{i}" for i in range(7)]
         with (
-            patch.object(self.mod, "resolve_gemini_api_key", return_value="AIzaUnitTestKey"),
-            patch.object(self.mod, "_call_gemini_api_direct", side_effect=fake_call),
+            patch.dict(os.environ, {"GEMINI_API_KEY": "unused-env-key"}),
+            patch.object(self.mod, "gemini_bws", provider),
+            patch.object(self.mod, "_encode_image_part", side_effect=lambda t: int(t.item())),
+            patch.object(self.mod.aiohttp, "ClientSession") as session,
         ):
+            session.return_value.__aenter__.return_value = SimpleNamespace(post=post)
             out1 = await self.run_graph(graph, engine)
             self.assertEqual(out1[:4], ["motion 1->2", "motion 2->3", "motion 3->4", "motion 4->1"])
             self.assertEqual(len(calls), 4)
-            self.assertEqual(calls[0][0], "gemini-3.8-flash")
+            self.assertEqual(calls[0][0], "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent")
+            self.assertEqual(provider.get_gemini_api_key.call_count, 4)
+            self.assertNotIn("test-key-", str(graph) + str(engine.server.send_sync.call_args_list))
             self.assertEqual(summaries(engine), [{"cached": 0, "generated": 4, "tokens": 2000, "billing": "api_key"}])
 
             # Change image 4 only -> reuses 1->2 and 2->3 from cache, regenerates 3->4 and 4->1!
@@ -362,6 +380,8 @@ class GeminiBatchAPITests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(out2[:4], ["motion 1->2", "motion 2->3", "motion 3->40", "motion 40->1"])
             self.assertEqual(len(calls), 6)
             self.assertEqual(summaries(engine), [{"cached": 2, "generated": 2, "tokens": 1000, "billing": "api_key"}])
+            self.assertEqual(await self.run_graph(graph, engine), out2)
+            self.assertEqual(provider.get_gemini_api_key.call_count, 6)
 
             # Custom model ID routes cleanly.
             custom_graph = self.api_workflow(
@@ -370,12 +390,34 @@ class GeminiBatchAPITests(unittest.IsolatedAsyncioTestCase):
             )
             out3 = await self.run_graph(custom_graph)
             self.assertEqual(out3[0], "motion 1->2")
-            self.assertEqual(calls[-1], ("gemini-3.1-pro-preview", "DEFAULT", (1, 2)))
+            self.assertTrue(calls[-1][0].endswith("/gemini-3.1-pro-preview:generateContent"))
+            self.assertEqual(calls[-1][1:], (None, (1, 2)))
 
-        # Preflight fails before any API call when key is missing.
+    async def test_bws_failure_never_falls_back_or_posts(self):
+        provider = Mock()
+        provider.configured.return_value = True
+        provider.get_gemini_api_key.side_effect = RuntimeError("Bitwarden unavailable")
         with (
-            patch.object(self.mod, "resolve_gemini_api_key", side_effect=ValueError("Missing Google AI Studio API key.")),
-            patch.object(self.mod, "_call_gemini_api_direct", new_callable=AsyncMock) as mocked,
+            patch.dict(os.environ, {"GEMINI_API_KEY": "unused-env-key"}),
+            patch.object(self.mod, "gemini_bws", provider),
+            patch.object(self.mod, "_encode_image_part", return_value={}),
+            patch.object(self.mod.aiohttp, "ClientSession") as session,
         ):
-            await self.run_graph(self.api_workflow(count=2, loop=False), error="Missing Google AI Studio API key")
-            mocked.assert_not_awaited()
+            await self.run_graph(self.api_workflow(count=2, loop=False), error="Bitwarden unavailable")
+            session.return_value.__aenter__.return_value.post.assert_not_called()
+            provider.get_gemini_api_key.assert_called_once()
+
+    async def test_direct_request_rejects_redirects_and_does_not_echo_error_body(self):
+        @asynccontextmanager
+        async def redirect(url, **kwargs):
+            self.assertFalse(kwargs["allow_redirects"])
+            yield SimpleNamespace(status=307, json=AsyncMock(return_value={"error": {"message": "secret-data"}}))
+
+        with (
+            patch.object(self.mod, "resolve_gemini_api_key", return_value="secret-data"),
+            patch.object(self.mod.aiohttp, "ClientSession") as session,
+        ):
+            session.return_value.__aenter__.return_value = SimpleNamespace(post=redirect)
+            with self.assertRaisesRegex(RuntimeError, "HTTP 307") as failure:
+                await self.mod._call_gemini_api_direct("test-model", "test", [], "LOW", 100, 1)
+            self.assertNotIn("secret-data", str(failure.exception))

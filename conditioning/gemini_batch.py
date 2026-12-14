@@ -1,11 +1,13 @@
 """One Gemini motion description per consecutive FLF image pair."""
 
+import asyncio
 import base64
 from dataclasses import dataclass
 from decimal import Decimal
 from io import BytesIO
 import os
 from pathlib import Path
+from urllib.parse import quote
 
 import aiohttp
 import folder_paths
@@ -17,6 +19,13 @@ from comfy_execution.graph_utils import GraphBuilder
 from comfy_execution.utils import get_executing_context
 
 from .flf_chain import flf_image_inputs
+
+try:
+    import tools.gemini_bws as gemini_bws
+except ModuleNotFoundError as exc:
+    if exc.name not in ("tools", "tools.gemini_bws"):
+        raise
+    gemini_bws = None
 
 
 MAX_IMAGES = 100
@@ -61,7 +70,9 @@ def _parse_key_file(path):
 
 
 def resolve_gemini_api_key():
-    """Read Google AI Studio API key from GEMINI_API_KEY / GOOGLE_API_KEY env var or ComfyUI user file."""
+    """A configured Bitwarden binding is authoritative, even if retrieval fails."""
+    if gemini_bws is not None and gemini_bws.configured():
+        return gemini_bws.get_gemini_api_key()
     for env_name in ("GEMINI_API_KEY", "GOOGLE_API_KEY"):
         val = os.environ.get(env_name, "").strip().strip("\"'")
         if val:
@@ -138,7 +149,7 @@ def _extract_direct_response(payload):
     return "\n".join(texts), total_tokens
 
 
-async def _call_gemini_api_direct(api_key, model_id, prompt, images, thinking_level, max_output_tokens, seed):
+async def _call_gemini_api_direct(model_id, prompt, images, thinking_level, max_output_tokens, seed):
     parts = [{"text": prompt}]
     for image in images:
         parts.append(_encode_image_part(image))
@@ -151,28 +162,19 @@ async def _call_gemini_api_direct(api_key, model_id, prompt, images, thinking_le
         "contents": [{"role": "user", "parts": parts}],
         "generationConfig": gen_config,
     }
-    url = f"{GEMINI_API_BASE_URL}/{model_id}:generateContent"
-    headers = {
-        "Content-Type": "application/json",
-        "x-goog-api-key": api_key,
-    }
+    url = f"{GEMINI_API_BASE_URL}/{quote(model_id, safe='')}:generateContent"
     timeout = aiohttp.ClientTimeout(total=180)
     async with aiohttp.ClientSession(timeout=timeout) as session:
-        async with session.post(url, headers=headers, json=body) as resp:
-            try:
+        headers = {"x-goog-api-key": await asyncio.to_thread(resolve_gemini_api_key)}
+        try:
+            async with session.post(url, headers=headers, json=body, allow_redirects=False) as resp:
+                if not 200 <= resp.status < 300:
+                    raise RuntimeError(f"Google Gemini API returned HTTP {resp.status} for model '{model_id}'.")
                 data = await resp.json(content_type=None)
-            except Exception:
-                raw_text = await resp.text()
-                data = {"error": {"message": raw_text[:400]}}
-            if resp.status >= 400:
-                err = data.get("error") if isinstance(data, dict) else None
-                if isinstance(err, dict):
-                    status = err.get("status") or resp.status
-                    message = err.get("message") or str(data)[:400]
-                else:
-                    status = resp.status
-                    message = str(data)[:400]
-                raise RuntimeError(f"Google Gemini API error ({status}) for model '{model_id}': {message}")
+        except (aiohttp.ClientError, TimeoutError, ValueError):
+            raise RuntimeError("Google Gemini request failed. Check the connection and model.") from None
+        finally:
+            headers.clear()
     return _extract_direct_response(data)
 
 
@@ -354,8 +356,8 @@ class H3GeminiFLFBatchAPI(io.ComfyNode):
             ],
             description=(
                 "Drop cycles from H3 FLF Continuation Schedule to wire the images and motion prompts. "
-                "Calls Google AI Studio directly using your GEMINI_API_KEY env var (or user/h3_gemini_api_key.txt) "
-                "instead of ComfyUI credits, with no Comfy.org sign-in required. Caches each pair independently."
+                "Calls Google AI Studio directly using the configured Bitwarden key, or the environment / user "
+                "key file on installations without Bitwarden. Caches each pair independently."
             ),
             inputs=[
                 io.DynamicCombo.Input("model", options=models),
@@ -387,9 +389,6 @@ class H3GeminiFLFBatchAPI(io.ComfyNode):
         _check_schedule(cls.hidden, count, loop_all)
         if not shared_prompt.strip():
             raise ValueError("Enter a shared prompt or connect Prompt Selector before running Gemini.")
-        # Preflight key check before queuing any pair nodes.
-        resolve_gemini_api_key()
-
         selected_model = model["model"]
         if selected_model == "Custom model":
             model_id = (model.get("custom_model_id") or "").strip()
@@ -454,9 +453,7 @@ class H3GeminiFLFPairAPI(io.ComfyNode):
 
     @classmethod
     async def execute(cls, model_id, prompt, image_1, image_2, thinking_level, max_output_tokens, seed):
-        api_key = resolve_gemini_api_key()
         text, tokens = await _call_gemini_api_direct(
-            api_key=api_key,
             model_id=model_id,
             prompt=prompt,
             images=[image_1, image_2],
