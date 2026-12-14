@@ -500,3 +500,46 @@ test("newly created batch node shrinks from 100-output initial height before gra
         assert.equal(batch.size[1], 404);
     }
 });
+
+test("dropping FLF cycles onto API batch replaces a bypassed Partner batch and copies shared_prompt", async () => {
+    const graph = new MockGraph();
+    app.graph = graph;
+    const schedule = makeSchedule(graph, 610, 3, true);
+    const gold = makeBatch(graph, 620, 3, true);
+    const promptSrc = new MockNode(625, "H3ExperimentsPromptSelector");
+    promptSrc.addOutput("STRING", "STRING");
+    graph.add(promptSrc);
+    promptSrc.connect(0, gold, "shared_prompt");
+
+    gold.onConnectInput(gold.findInputSlot("cycles"), "INT", schedule.outputs[2], schedule, 2);
+    await flush();
+    gold.mode = 4;
+    await flush();
+    assert.equal(gold.properties.h3_flf_paused, true);
+
+    const apiBatch = new MockNode(630, "H3ExperimentsGeminiFLFBatchAPI");
+    apiBatch.widgets.push(
+        makeWidget("image_count", "2"),
+        makeWidget("image_count.loop_all", false),
+        makeWidget("shared_prompt", ""),
+    );
+    for (let i = 1; i <= 3; i++) apiBatch.addInput(`image_count.images.image_${i}`, "IMAGE");
+    apiBatch.addInput("shared_prompt", "STRING");
+    for (let i = 1; i <= 3; i++) apiBatch.addOutput(`prompt_${i}`, "STRING");
+    graph.add(apiBatch);
+    extension.nodeCreated(apiBatch);
+
+    apiBatch.onConnectInput(apiBatch.findInputSlot("cycles"), "INT", schedule.outputs[2], schedule, 2);
+    await flush();
+
+    assert.equal(apiBatch.getInputLink(apiBatch.findInputSlot("shared_prompt"))?.origin_id, 625);
+    assert.equal(apiBatch.widgets.find(w => w.name === "image_count").hidden, true);
+    assert.equal(apiBatch.widgets.find(w => w.name === "image_count.loop_all").hidden, true);
+    assert.deepEqual(promptLinks(schedule), [
+        ["image_count.prompt_1", 630],
+        ["image_count.prompt_2", 630],
+        ["loop_prompt", 630],
+    ]);
+    assert.equal(gold.properties.h3_flf_paused, undefined);
+    assert.equal(gold.inputs.find(i => i.name === "cycles").label, "Drop FLF cycles here");
+});

@@ -232,7 +232,7 @@ function attach(batch, schedule) {
     const old = linkedSchedule(batch);
     if (old && old !== schedule) disconnectPrompts(batch, old);
     const previous = source(schedule, promptName(1));
-    const gemini = previous && schedule.graph.getNodeById(previous.origin_id);
+    const gemini = (previous && schedule.graph.getNodeById(previous.origin_id)) || scheduleBatch(schedule);
     if (!source(batch, "shared_prompt") && !widget(batch, "shared_prompt").value) {
         if (gemini?.type === "GeminiNodeV3" && source(gemini, "model.prompt")) {
             mirror(gemini, "model.prompt", batch, "shared_prompt");
@@ -240,6 +240,10 @@ function attach(batch, schedule) {
             if (source(gemini, "shared_prompt")) mirror(gemini, "shared_prompt", batch, "shared_prompt");
             else if (widget(gemini, "shared_prompt")?.value) widget(batch, "shared_prompt").value = widget(gemini, "shared_prompt").value;
         }
+    }
+    if (isBatchNode(gemini) && gemini !== batch) {
+        delete gemini.properties.h3_flf_paused;
+        delete gemini.properties.h3_flf_schedule_id;
     }
     const shared = widget(schedule, "shared_prompt");
     if (shared.value && !isInactive(batch)) {
@@ -257,6 +261,7 @@ function attach(batch, schedule) {
     if (isInactive(batch)) batch.properties.h3_flf_paused = true;
     else delete batch.properties.h3_flf_paused;
     refresh(batch, schedule);
+    if (isBatchNode(gemini) && gemini !== batch) refresh(gemini);
 }
 
 // FLF already depends on these strings. Treat the reverse drag as a wiring
