@@ -2,11 +2,17 @@ import { app } from "../../scripts/app.js";
 
 const promptName = /^(image_count\.prompt_\d+|loop_prompt)$/;
 
+function snapLength(value, fallback = 56) {
+    const n = Number(value);
+    const base = Number.isFinite(n) ? n : fallback;
+    return Math.min(3600, 5 + 17 * Math.max(0, Math.floor((base - 5) / 17 + 0.5)));
+}
+
 function widgetNames(count) {
     return ["width", "height", "length", "image_count",
         ...Array.from({ length: count - 1 }, (_, i) => `image_count.prompt_${i + 1}`),
         "image_count.reanchor_junction", "shared_prompt", "shared_prompt_text", "loop_all", "loop_prompt",
-        "shared_audio_prompt", "trigger_word"];
+        "shared_audio_prompt", "trigger_word", "custom_lengths", "custom_lengths_json"];
 }
 
 function rememberPrompts(node) {
@@ -16,15 +22,108 @@ function rememberPrompts(node) {
     }
 }
 
+function hydrateLengths(node) {
+    const raw = node.widgets.find(widget => widget.name === "custom_lengths_json")?.value;
+    if (!raw || typeof raw !== "string" || !raw.trim()) return;
+    try {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+            const saved = node.properties.h3_flf_lengths ??= {};
+            for (const [key, value] of Object.entries(parsed)) {
+                saved[key] = snapLength(value);
+            }
+        }
+    } catch {
+        // Ignore malformed legacy string; rebuildSections will rewrite valid JSON.
+    }
+}
+
+function syncCustomLengthsJson(node) {
+    const jsonWidget = node.widgets.find(widget => widget.name === "custom_lengths_json");
+    if (!jsonWidget) return;
+    const count = Number(node.widgets.find(widget => widget.name === "image_count")?.value ?? 2);
+    const useLoop = node.widgets.find(widget => widget.name === "loop_all")?.value === true;
+    const defaultLen = snapLength(node.widgets.find(widget => widget.name === "length")?.value ?? 56);
+    const saved = node.properties.h3_flf_lengths ??= {};
+    const payload = {};
+    for (let index = 1; index < count; index++) {
+        const key = String(index);
+        payload[key] = Object.hasOwn(saved, key) ? snapLength(saved[key], defaultLen) : defaultLen;
+    }
+    if (useLoop) {
+        payload.loop = Object.hasOwn(saved, "loop") ? snapLength(saved.loop, defaultLen) : defaultLen;
+    }
+    jsonWidget.value = JSON.stringify(payload);
+}
+
+function getTransitionLengthWidget(node, key, label, initialValue) {
+    const cache = node.h3FLFLengthWidgets ??= {};
+    let lengthWidget = cache[key];
+    if (!lengthWidget) {
+        const name = `h3_flf_length_${key}`;
+        const onChange = value => {
+            const snapped = snapLength(value);
+            lengthWidget.value = snapped;
+            (node.properties.h3_flf_lengths ??= {})[key] = snapped;
+            syncCustomLengthsJson(node);
+            node.setDirtyCanvas(true, true);
+        };
+        const options = { min: 5, max: 3600, step: 170, step2: 17, precision: 0, serialize: false };
+        if (typeof node.addWidget === "function") {
+            lengthWidget = node.addWidget("number", name, initialValue, onChange, options);
+            const idx = node.widgets.indexOf(lengthWidget);
+            if (idx >= 0) node.widgets.splice(idx, 1);
+            const stepTo = (next, opts) => {
+                if (opts && typeof lengthWidget.setValue === "function") lengthWidget.setValue(next, opts);
+                else onChange(next);
+            };
+            lengthWidget.incrementValue = opts => stepTo(snapLength(lengthWidget.value + 17), opts);
+            lengthWidget.decrementValue = opts => stepTo(snapLength(lengthWidget.value - 17), opts);
+            const click = lengthWidget.onClick;
+            if (typeof click === "function") {
+                lengthWidget.onClick = function (opts) {
+                    const x = opts.e.canvasX - node.pos[0];
+                    const dir = x < 40 ? -1 : x > (this.width || node.size[0]) - 40 ? 1 : 0;
+                    if (dir) stepTo(snapLength(this.value + dir * 17), opts);
+                    else click.call(this, opts);
+                };
+            }
+        } else {
+            lengthWidget = {
+                type: "number", name, label, value: initialValue, options,
+                callback: onChange,
+                setValue(next) { onChange(next); },
+            };
+        }
+        lengthWidget.serialize = false;
+        lengthWidget.h3FLFLengthWidget = true;
+        cache[key] = lengthWidget;
+    }
+    lengthWidget.label = label;
+    lengthWidget.value = initialValue;
+    lengthWidget.hidden = false;
+    return lengthWidget;
+}
+
 function rebuildSections(node) {
-    node.widgets = node.widgets.filter(widget => widget.type !== "h3_flf_header");
+    node.widgets = node.widgets.filter(widget => widget.type !== "h3_flf_header" && !widget.h3FLFLengthWidget);
+    const globalLength = node.widgets.find(widget => widget.name === "length");
     const shared = node.widgets.find(widget => widget.name === "shared_prompt");
     const sharedText = node.widgets.find(widget => widget.name === "shared_prompt_text");
     const triggerWord = node.widgets.find(widget => widget.name === "trigger_word");
     const sharedAudio = node.widgets.find(widget => widget.name === "shared_audio_prompt");
     const loop = node.widgets.find(widget => widget.name === "loop_all");
+    const customLengths = node.widgets.find(widget => widget.name === "custom_lengths");
+    const customLengthsJson = node.widgets.find(widget => widget.name === "custom_lengths_json");
     const useLoop = loop?.value === true;
     const useShared = shared?.value === true;
+    const useCustomLengths = customLengths?.value === true;
+    if (globalLength) {
+        globalLength.hidden = useCustomLengths;
+    }
+    if (customLengthsJson) {
+        customLengthsJson.hidden = true;
+    }
     if (sharedText) {
         sharedText.hidden = !useShared;
         sharedText.computeLayoutSize = () => ({ minHeight: 140, maxHeight: 200 });
@@ -51,8 +150,10 @@ function rebuildSections(node) {
         }
     }
     const saved = node.properties.h3_flf_prompts ??= {};
+    const savedLengths = node.properties.h3_flf_lengths ??= {};
+    const defaultLen = snapLength(globalLength?.value ?? 56);
     const count = Number(node.widgets.find(widget => widget.name === "image_count").value);
-    const controls = [reanchor, shared, loop, triggerWord, sharedText, sharedAudio].filter(Boolean);
+    const controls = [reanchor, shared, loop, customLengths, customLengthsJson, triggerWord, sharedText, sharedAudio].filter(Boolean);
     const prompts = node.widgets.filter(widget => promptName.test(widget.name));
     node.widgets = node.widgets.filter(widget => !controls.includes(widget) && !prompts.includes(widget));
     node.widgets.push(...controls);
@@ -93,8 +194,15 @@ function rebuildSections(node) {
             },
         };
         node.widgets.push(header);
+        if (useCustomLengths && (index < count || useLoop)) {
+            const key = index === count ? "loop" : String(index);
+            const val = Object.hasOwn(savedLengths, key) ? snapLength(savedLengths[key], defaultLen) : defaultLen;
+            const label = index === count ? `Loop length (${count} → 1)` : `Length (${index} → ${index + 1})`;
+            node.widgets.push(getTransitionLengthWidget(node, key, label, val));
+        }
         if (prompt) node.widgets.push(prompt);
     }
+    if (useCustomLengths) syncCustomLengthsJson(node);
     node.widgets_start_y = 80;
     node.setSize([Math.max(520, node.size[0]), node.computeSize()[1]]);
     node.setDirtyCanvas(true, true);
@@ -118,7 +226,7 @@ app.registerExtension({
                 });
                 return result;
             };
-            for (const control of this.widgets.filter(widget => ["shared_prompt", "loop_all"].includes(widget.name))) {
+            for (const control of this.widgets.filter(widget => ["shared_prompt", "loop_all", "custom_lengths"].includes(widget.name))) {
                 const callback = control.callback;
                 control.callback = (...args) => {
                     rememberPrompts(this);
@@ -140,13 +248,20 @@ app.registerExtension({
         const serialize = nodeType.prototype.onSerialize;
         nodeType.prototype.onSerialize = function (info) {
             serialize?.apply(this, arguments);
+            if (this.widgets.find(widget => widget.name === "custom_lengths")?.value === true) {
+                syncCustomLengthsJson(this);
+            }
             const count = Number(this.widgets.find(widget => widget.name === "image_count").value);
-            info.widgets_values = widgetNames(count).map(name => this.widgets.find(widget => widget.name === name)?.value);
+            info.widgets_values = widgetNames(count)
+                .map(name => this.widgets.find(widget => widget.name === name))
+                .filter(Boolean)
+                .map(widget => widget.value);
         };
         const configure = nodeType.prototype.onConfigure;
         nodeType.prototype.onConfigure = function () {
             const result = configure?.apply(this, arguments);
             rememberPrompts(this);
+            hydrateLengths(this);
             const reanchor = this.widgets.find(widget => widget.name === "image_count.reanchor_junction");
             if (reanchor) this.properties.h3_flf_reanchor_junction = reanchor.value;
             queueMicrotask(() => rebuildSections(this));

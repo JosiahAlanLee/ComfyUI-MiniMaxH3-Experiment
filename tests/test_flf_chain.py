@@ -109,7 +109,10 @@ class FLFChainTests(unittest.TestCase):
         )
         self.assertEqual([text for text, _ in self.clip.calls], ["morph A to B", ""])
         optional_keys = list(H3FLFContinuationSchedule.GET_NODE_INFO_V1()["input"]["optional"].keys())
-        self.assertEqual(optional_keys[-2:], ["shared_audio_prompt", "trigger_word"])
+        self.assertEqual(
+            optional_keys[-4:],
+            ["shared_audio_prompt", "trigger_word", "custom_lengths", "custom_lengths_json"],
+        )
 
     def test_bypassed_or_muted_gemini_prompt_links_fall_back_to_trigger_word_only(self):
         cls = H3FLFContinuationSchedule
@@ -501,6 +504,51 @@ class FLFChainTests(unittest.TestCase):
             [kf["resolved_frame_index"] for kf in prepared_short[0][SCHEDULE_KEY]["cycle_entries"][1][1]["minimax_keyframes"]],
             [55, 72],
         )
+
+    def test_flf_schedule_custom_lengths_populates_cycle_lengths_and_anchors(self):
+        fields = {
+            "image_count": "4",
+            "images": {f"image_{i + 1}": img for i, img in enumerate([*self.images, self.images[0]])},
+            "prompt_1": "a to b",
+            "prompt_2": "b to c",
+            "prompt_3": "c to d",
+        }
+        # custom_lengths=False ignores custom_lengths_json completely.
+        pos_off, lat_off, _ = H3FLFContinuationSchedule.execute(
+            self.clip, self.vae, 96, 64, 56, fields,
+            loop_all=True, loop_prompt="d to a",
+            custom_lengths=False, custom_lengths_json='{"1": 73, "2": 90, "3": 39, "loop": 73}',
+        ).result
+        self.assertNotIn("cycle_lengths", pos_off[0][1][SCHEDULE_KEY])
+        self.assertEqual(c.frame_count(c.av_streams(lat_off)[0]), 56)
+
+        # custom_lengths=True uses cycle_lengths[0] for initial latent, snaps values, and stores schedule["cycle_lengths"].
+        pos_on, lat_on, cycles = H3FLFContinuationSchedule.execute(
+            self.clip, self.vae, 96, 64, 56, fields,
+            loop_all=True, loop_prompt="d to a",
+            custom_lengths=True, custom_lengths_json='{"1": 73, "2": 88, "3": 39, "loop": 73}',
+        ).result
+        self.assertEqual(cycles, 4)
+        self.assertEqual(c.frame_count(c.av_streams(lat_on)[0]), 73)
+        self.assertEqual(pos_on[0][1][SCHEDULE_KEY]["cycle_lengths"], [73, 90, 39, 73])
+
+        # resolve_cycle_windows applies loop_closing_window to the closing cycle's custom length.
+        windows = c.resolve_cycle_windows([pos_on[0][1]], 4, 73, 22, loop_all=True)
+        self.assertEqual(windows, [73, 90, 39, 107])
+
+        # prepare_prompt_blends accumulates variable cycle start frames accurately.
+        prepared = prepare_prompt_blends([pos_on[0][1]], 4, 73, 22, cycle_windows=windows)
+        ce = prepared[0][SCHEDULE_KEY]["cycle_entries"]
+        # Cycle 0: 0..72; Cycle 1: start=51, end=51+90-1=140; Cycle 2: start=51+68=119, end=119+39-1=157; Cycle 3: closing=[]
+        self.assertEqual([kf["resolved_frame_index"] for kf in ce[0][1]["minimax_keyframes"]], [0, 72])
+        self.assertEqual([kf["resolved_frame_index"] for kf in ce[1][1]["minimax_keyframes"]], [72, 140])
+        self.assertEqual([kf["resolved_frame_index"] for kf in ce[2][1]["minimax_keyframes"]], [140, 157])
+        self.assertEqual(ce[3][1]["minimax_keyframes"], [])
+
+        # Cycle custom length <= context raises a clear ValueError.
+        bad_src = {SCHEDULE_KEY: {"cycle_lengths": [56, 22, 56]}}
+        with self.assertRaisesRegex(ValueError, "must exceed context_frames"):
+            c.resolve_cycle_windows([bad_src], 3, 56, 22, loop_all=False)
 
 
 if __name__ == "__main__":

@@ -56,6 +56,43 @@ def schedule_closing_extra_frames(sources):
     return 0
 
 
+def schedule_cycle_lengths(sources):
+    for source in sources:
+        schedule = source.get(SCHEDULE_KEY)
+        if isinstance(schedule, dict) and schedule.get("cycle_lengths"):
+            return [int(v) for v in schedule["cycle_lengths"]]
+    return None
+
+
+def resolve_cycle_windows(sources, cycles, window, context, *, loop_all=False, has_initial_history=False):
+    """Resolve exact phase-aligned (5 + 17k) window lengths for every cycle 0..cycles-1."""
+    raw_lengths = schedule_cycle_lengths(sources)
+    final_extra = schedule_closing_extra_frames(sources)
+    resolved = []
+    for index in range(cycles):
+        if raw_lengths:
+            base = raw_lengths[index] if index < len(raw_lengths) else raw_lengths[-1]
+        else:
+            base = int(window)
+        if index == cycles - 1:
+            cycle_w = final_cycle_window(
+                base,
+                context,
+                loop_all=loop_all,
+                extra_frames=final_extra,
+                has_history=(cycles > 1 or has_initial_history),
+            )
+        else:
+            if (index > 0 or has_initial_history) and base < int(context) + 17:
+                raise ValueError(
+                    f"Cycle {index + 1} custom length ({base}f) must exceed context_frames ({context}f) "
+                    f"by at least 17 frames (minimum {int(context) + 17}f)."
+                )
+            cycle_w = int(base)
+        resolved.append(cycle_w)
+    return resolved
+
+
 def audio_tick(frame):
     return round(frame * 40 / FPS)
 
@@ -364,13 +401,21 @@ def validate_state(state):
     video, audio = av_streams(state["latent"])
     if frame_count(video) != state["frames"] or audio.shape[-1] != audio_tick(state["frames"]):
         raise ValueError("H3 checkpoint tensor lengths do not match its saved timeline.")
-    expected = state["window_frames"] + (state["completed_cycles"] - 1) * (state["window_frames"] - state["context_frames"])
-    if state.get("loop_closed"):
-        expected += state["loop_window_frames"] - state["window_frames"]
-        if state["loop_trim_frames"] != state["context_frames"]:
+    if "cycle_windows" in state:
+        cw = state["cycle_windows"]
+        if not isinstance(cw, list) or len(cw) != state["completed_cycles"]:
+            raise ValueError("H3 checkpoint cycle count does not match its saved timeline.")
+        expected = cw[0] + sum(w - state["context_frames"] for w in cw[1:])
+        if state.get("loop_closed") and state["loop_trim_frames"] != state["context_frames"]:
             raise ValueError("H3 loop checkpoint has an invalid opening overlap.")
-    elif state.get("final_window_frames") is not None:
-        expected += state["final_window_frames"] - state["window_frames"]
+    else:
+        expected = state["window_frames"] + (state["completed_cycles"] - 1) * (state["window_frames"] - state["context_frames"])
+        if state.get("loop_closed"):
+            expected += state["loop_window_frames"] - state["window_frames"]
+            if state["loop_trim_frames"] != state["context_frames"]:
+                raise ValueError("H3 loop checkpoint has an invalid opening overlap.")
+        elif state.get("final_window_frames") is not None:
+            expected += state["final_window_frames"] - state["window_frames"]
     if state["completed_cycles"] < 1 or expected != state["frames"]:
         raise ValueError("H3 checkpoint cycle count does not match its saved timeline.")
 
@@ -492,20 +537,27 @@ class H3ContinuationSampler:
             raise ValueError("This loop checkpoint is already closed. Resume from a checkpoint before the closing cycle to extend it.")
         if state and state.get("final_window_frames") is not None and cycles > completed:
             raise ValueError("This checkpoint already ended with a resized final cycle. Resume from a checkpoint before the final cycle to extend it.")
-        # Phase-aligned (5 + 17k) final window: full-latitude closing bridge for loop_all, plus optional extra_frames from H3 Loop Closing Bridge.
-        final_extra = schedule_closing_extra_frames(original_sources)
-        final_has_history = (cycles > 1) or (state is not None)
-        final_window = final_cycle_window(
-            window, context, loop_all=loop_all, extra_frames=final_extra, has_history=final_has_history
+        # Phase-aligned (5 + 17k) per-cycle windows (supports FLF custom lengths + loop closing bridge).
+        cycle_windows = resolve_cycle_windows(
+            original_sources, cycles, window, context, loop_all=loop_all, has_initial_history=(state is not None)
         )
+        prior_windows = list(state.get("cycle_windows") or [state["window_frames"]] * completed) if state else []
+        if prior_windows and len(prior_windows) <= len(cycle_windows):
+            cycle_windows[:len(prior_windows)] = prior_windows
+        has_custom_lengths = schedule_cycle_lengths(original_sources) is not None or any(
+            w != window for w in cycle_windows[:-1]
+        )
+        max_window = max(cycle_windows) if cycle_windows else window
         if cycles > completed:
-            original_sources = prepare_prompt_blends(original_sources, cycles, window, context, final_window=final_window)
+            original_sources = prepare_prompt_blends(
+                original_sources, cycles, window, context, cycle_windows=cycle_windows
+            )
         scheduled = any(source.get(SCHEDULE_KEY) for source in original_sources)
         contexts = None
         if scheduled:
             contexts = ([source["cross_attn"] for source in original_sources] if masked else
                         guider.original_conds["positive"][0]["cross_attn"].split(guider.lengths, dim=1))
-        sources = resize_source_masks(original_sources, video, window, guider.mask_space) if cycles > max(1, completed) else None
+        sources = resize_source_masks(original_sources, video, max_window, guider.mask_space) if cycles > max(1, completed) else None
         report = [f"Window {window} frames; context {context}; cycles {completed} -> {max(cycles, completed)}.",
                   "Direct AV carry; sampler requests no decode or explicit model unload. External preview patches still apply. Resume uses connected model/conditioning."]
         report.append("Model clock: window_local. Report frames, masks and stitching stay global.")
@@ -520,14 +572,14 @@ class H3ContinuationSampler:
         current_guider.model_patcher.model_options = comfy.model_patcher.create_model_options_clone(guider.model_options)
         current_guider.model_options = current_guider.model_patcher.model_options
         # The masked guider refines several distinct branches, including embedding-overlap pairs.
-        with ContinuationPreparation(current_guider.model_patcher, video, audio, max(window, final_window), cache_text=not masked) as preparation:
+        with ContinuationPreparation(current_guider.model_patcher, video, audio, max_window, cache_text=not masked) as preparation:
             for index in range(completed, cycles):
                 comfy.model_management.throw_exception_if_processing_interrupted()
                 started = perf_counter()
                 start = state["frames"] - context if state else 0
                 is_final = index == cycles - 1
                 closing = loop_all and is_final
-                cycle_window = final_window if is_final else window
+                cycle_window = cycle_windows[index]
                 if cycle_window != window:
                     cycle_template = {"samples": comfy.nested_tensor.NestedTensor((
                         video.new_zeros((*video.shape[:2], video_latent_t(cycle_window), *video.shape[3:])),
@@ -589,12 +641,15 @@ class H3ContinuationSampler:
                 if state:
                     result, video_error, audio_error = append_future(state["latent"], result, context, tail_frames)
                     errors += f"; preserved-prefix max error video={video_error:.3g}, audio={audio_error:.3g}"
+                prior_windows = [*prior_windows, cycle_window]
                 state = {"latent": result, "frames": start + cycle_window, "completed_cycles": index + 1,
                          "window_frames": window, "context_frames": context, "mask_playback": mask_playback,
                          "last_seed": current_noise.seed, "model_clock": "window_local"}
+                if has_custom_lengths:
+                    state["cycle_windows"] = list(prior_windows)
                 if closing:
                     state.update(loop_closed=True, loop_window_frames=cycle_window, loop_trim_frames=context)
-                elif is_final and cycle_window != window:
+                elif is_final and cycle_window != window and not has_custom_lengths:
                     state["final_window_frames"] = cycle_window
                 if tail_frames:
                     state.update(editable_tail_frames=tail_frames, editable_tail_strength=1.)

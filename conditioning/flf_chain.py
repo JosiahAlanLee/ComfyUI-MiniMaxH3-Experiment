@@ -1,7 +1,34 @@
+import json
+
 from comfy_api.latest import io
 from comfy_extras.nodes_minimax_h3 import _empty_av_latent, _resize
 
 from .prompt_schedule import SCHEDULE_KEY
+
+
+def snap_h3_length(value):
+    return min(3600, 5 + 17 * max(0, round((int(value) - 5) / 17)))
+
+
+def parse_custom_lengths(raw_json, count, loop_all, fallback_length):
+    default_len = snap_h3_length(fallback_length)
+    parsed = {}
+    if raw_json and str(raw_json).strip():
+        try:
+            data = json.loads(raw_json)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"Malformed custom_lengths_json: {exc.msg}.") from exc
+        if not isinstance(data, dict):
+            raise ValueError("custom_lengths_json must decode to a JSON object mapping transition keys to frame counts.")
+        parsed = data
+    lengths = []
+    for index in range(1, count):
+        value = parsed.get(str(index), default_len)
+        lengths.append(snap_h3_length(value))
+    if loop_all:
+        value = parsed.get("loop", default_len)
+        lengths.append(snap_h3_length(value))
+    return lengths
 
 
 def flf_image_inputs(count):
@@ -104,6 +131,10 @@ class H3FLFContinuationSchedule(io.ComfyNode):
                 io.String.Input("trigger_word", default="", optional=True, multiline=False,
                     dynamic_prompts=True, display_name="Trigger word",
                     tooltip="Optional LoRA trigger prefix prepended to every transition prompt (including shared and loop prompts), e.g. 'AnimateDiff, '. Leave blank for no change."),
+                io.Boolean.Input("custom_lengths", default=False, optional=True, display_name="custom lengths",
+                    tooltip="Set an individual frame length (on H3's 5+17k grid) for each transition instead of one global length. Initializes each transition from the global length."),
+                io.String.Input("custom_lengths_json", default="", optional=True, multiline=False,
+                    tooltip="Internal JSON storage for per-transition custom lengths when custom lengths is enabled."),
             ],
             outputs=[io.Conditioning.Output(display_name="positive"), io.Latent.Output(),
                      io.Int.Output(display_name="cycles", tooltip="Image count minus one, or image count with loop all. Connect to the continuation sampler.")],
@@ -112,9 +143,16 @@ class H3FLFContinuationSchedule(io.ComfyNode):
 
     @classmethod
     def execute(cls, clip, vae, width, height, length, image_count, shared_prompt=False, shared_prompt_text="",
-                loop_all=False, loop_prompt="", shared_audio_prompt="", trigger_word=""):
+                loop_all=False, loop_prompt="", shared_audio_prompt="", trigger_word="",
+                custom_lengths=False, custom_lengths_json=""):
         count = int(image_count["image_count"])
-        latent, frames = _empty_av_latent(width, height, length)
+        cycle_lengths = (
+            parse_custom_lengths(custom_lengths_json, count, loop_all, length)
+            if custom_lengths
+            else None
+        )
+        initial_length = cycle_lengths[0] if cycle_lengths else length
+        latent, frames = _empty_av_latent(width, height, initial_length)
         images, anchors = [], []
         for index in range(1, count + 1):
             # Keep native first/follower crops, then reuse each shared image unchanged.
@@ -150,14 +188,17 @@ class H3FLFContinuationSchedule(io.ComfyNode):
             if len(result) != 1:
                 raise ValueError("H3 FLF continuation needs one encoding per transition, without CLIP timestep hooks.")
             context, metadata = result[0]
+            entry_frames = cycle_lengths[index] if cycle_lengths else frames
             entries.append([context, {**metadata, "minimax_keyframes": [
                 {"resolved_frame_index": 0, "latent": anchors[index]},
-                {"resolved_frame_index": frames - 1, "latent": anchors[following]},
+                {"resolved_frame_index": entry_frames - 1, "latent": anchors[following]},
             ]}])
         context, metadata = entries[0]
         schedule = {"distribution": "per_cycle", "entries": entries, "frame_chain": True}
         if loop_all:
             schedule["loop_all"] = True
+        if cycle_lengths is not None:
+            schedule["cycle_lengths"] = cycle_lengths
         if not image_count.get("reanchor_junction", True):
             schedule["reanchor_junction"] = False
         return io.NodeOutput([[context, {**metadata, SCHEDULE_KEY: schedule}]], latent, len(entries))

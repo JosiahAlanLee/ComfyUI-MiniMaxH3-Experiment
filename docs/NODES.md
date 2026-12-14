@@ -489,10 +489,16 @@ and cycles. Three images run **A -> B**, then **B -> C**. Connect `positive` to
 an H3 guider, `LATENT` to H3 Continuation Sampler, and `cycles` to its cycle input.
 No masks are required. Use the FL2VA model and its matching LoRA.
 
-- **re-anchor junction**, **shared prompt**, **loop all**, **Trigger word**, and
-  **Shared audio / music prompt** sit above the image sections. Trigger word
-  prepends one LoRA trigger prefix (e.g. `AnimateDiff, `) to every transition
-  prompt (including shared and loop prompts) when non-empty, and Shared audio /
+- **re-anchor junction**, **shared prompt**, **loop all**, **custom lengths**,
+  **Trigger word**, and **Shared audio / music prompt** sit above the image
+  sections. Enabling **custom lengths** hides the global `length` widget and
+  adds an individual `5 + 17k` frame-length control to each transition (plus
+  `Loop length` when `loop all` is enabled), pre-filled from the global
+  `length`; context overlap stays global on the continuation sampler, and
+  `loop all` automatically applies its full-latitude closing-bridge expansion
+  relative to `Loop length`. Trigger word prepends one LoRA trigger prefix
+  (e.g. `AnimateDiff, `) to every transition prompt (including shared and loop
+  prompts) when non-empty, and Shared audio /
   music prompt appends one common soundtrack/rhythm description to every
   transition prompt (including `loop_prompt`) before Qwen encoding when
   non-empty.

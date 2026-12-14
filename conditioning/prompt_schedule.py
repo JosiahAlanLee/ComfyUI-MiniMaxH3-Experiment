@@ -135,7 +135,7 @@ def blend_cycle_images(entries, cycle_entries, cycles, distribution, strength):
     return result, plans
 
 
-def prepare_prompt_blends(sources, cycles, window, context, final_window=None):
+def prepare_prompt_blends(sources, cycles, window, context, final_window=None, cycle_windows=None):
     prepared = []
     for source in sources:
         schedule = source.get(SCHEDULE_KEY)
@@ -146,16 +146,23 @@ def prepare_prompt_blends(sources, cycles, window, context, final_window=None):
             entries = []
             inset = schedule.get("endpoint_inset_frames", 0)
             skip_fourth = schedule.get("skip_every_fourth_image", False)
+            if cycle_windows is not None:
+                resolved_windows = [int(w) for w in cycle_windows]
+            else:
+                resolved_windows = [
+                    final_window if (final_window is not None and c == cycles - 1) else window
+                    for c in range(cycles)
+                ]
+            start = 0
             for cycle in range(cycles):
                 closing = schedule.get("loop_all", False) and cycle == cycles - 1
                 last = len(schedule["entries"]) - (2 if schedule.get("loop_all") else 1)
                 entry = len(schedule["entries"]) - 1 if closing else min(cycle, last)
                 embedding, metadata = schedule["entries"][entry]
-                start = cycle * (window - context)
+                cycle_w = resolved_windows[cycle]
                 first_inset = 0 if skip_fourth and (entry + 1) % 4 == 0 else inset
                 last_inset = 0 if skip_fourth and (entry + 2) % 4 == 0 else inset
-                cycle_end_window = final_window if (final_window is not None and cycle == cycles - 1) else window
-                positions = (start + context - 1 - first_inset if cycle else 0, start + cycle_end_window - 1 - last_inset)
+                positions = (start + context - 1 - first_inset if cycle else 0, start + cycle_w - 1 - last_inset)
                 anchors = [{**anchor, "resolved_frame_index": position}
                            for anchor, position in zip(metadata["minimax_keyframes"], positions)]
                 if cycle and not schedule.get("reanchor_junction", True):
@@ -163,6 +170,7 @@ def prepare_prompt_blends(sources, cycles, window, context, final_window=None):
                 if closing:
                     anchors = []
                 entries.append([embedding, {**metadata, "minimax_keyframes": anchors}])
+                start += cycle_w - context
             prepared.append({**source, SCHEDULE_KEY: {**schedule, "cycle_entries": entries}})
             continue
         mode, strength = schedule.get("blend_mode", "none"), schedule.get("blend_strength", 1.)

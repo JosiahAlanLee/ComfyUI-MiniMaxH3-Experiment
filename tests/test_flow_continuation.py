@@ -673,6 +673,76 @@ class FlowContinuationTests(unittest.TestCase):
         self.assertEqual(c.frame_count(v_short), 73)
         self.assertEqual(a_short.shape[-1], c.audio_tick(73))
 
+    def test_per_transition_custom_lengths_flow_sampler_loop_and_non_loop(self):
+        from h3_guider_test.conditioning.prompt_schedule import SCHEDULE_KEY
+
+        # 1. Non-loop 3 cycles with varying windows [56, 90, 39] at context=22:
+        #    total = 56 + (90 - 22) + (39 - 22) = 56 + 68 + 17 = 141f
+        nl_cond = [self.unmasked_cond(0)]
+        nl_cond[0][1][SCHEDULE_KEY] = {
+            "distribution": "per_cycle",
+            "entries": [self.unmasked_cond(0), self.unmasked_cond(1), self.unmasked_cond(0)],
+            "frame_chain": False,
+            "loop_all": False,
+            "cycle_lengths": [56, 90, 39],
+        }
+        g_nl = Guider_Basic(self.patcher.clone())
+        g_nl.set_conds(nl_cond)
+        out_nl, st_nl, rep_nl = self.node.sample(
+            self.noise, g_nl, self.sigmas, self.latent(56),
+            cycles=3, context_frames=22, locked_frames=5, save_checkpoints=False,
+        )
+        self.assertEqual(st_nl["frames"], 141)
+        self.assertEqual(st_nl["cycle_windows"], [56, 90, 39])
+        self.assertIn("Custom cycle windows: 1=56f, 2=90f, 3=39f.", rep_nl)
+        v_nl, a_nl = c.av_streams(out_nl)
+        self.assertEqual(c.frame_count(v_nl), 141)
+        self.assertEqual(a_nl.shape[-1], c.audio_tick(141))
+
+        # 2. Loop 3 cycles with custom_lengths=[56, 90, 73] at context=22:
+        #    closing cycle uses loop_closing_window(73, 22) = 107f -> total = 56 + (90 - 22) + (107 - 22) = 209f
+        lp_cond = [self.unmasked_cond(0)]
+        lp_cond[0][1][SCHEDULE_KEY] = {
+            "distribution": "per_cycle",
+            "entries": [self.unmasked_cond(0), self.unmasked_cond(1), self.unmasked_cond(0)],
+            "frame_chain": False,
+            "loop_all": True,
+            "cycle_lengths": [56, 90, 73],
+        }
+        g_lp = Guider_Basic(self.patcher.clone())
+        g_lp.set_conds(lp_cond)
+        out_lp, st_lp, rep_lp = self.node.sample(
+            self.noise, g_lp, self.sigmas, self.latent(56),
+            cycles=3, context_frames=22, locked_frames=5, save_checkpoints=False,
+        )
+        self.assertEqual(st_lp["frames"], 209)
+        self.assertEqual(st_lp["cycle_windows"], [56, 90, 107])
+        self.assertTrue(st_lp["loop_closed"])
+        self.assertEqual(st_lp["loop_trim_frames"], 22)
+        self.assertIn("Custom cycle windows: 1=56f, 2=90f, 3=107f.", rep_lp)
+        self.assertIn("Closing loop window: 107f (22f carry + 63f free + 22f opening).", rep_lp)
+        v_lp, a_lp = c.av_streams(out_lp)
+        self.assertEqual(c.frame_count(v_lp), 209)
+        self.assertEqual(a_lp.shape[-1], c.audio_tick(209))
+
+        # 3. Verify resume from cycle 2 checkpoint preserves custom cycle_windows cleanly!
+        g_r1 = Guider_Basic(self.patcher.clone())
+        g_r1.set_conds(nl_cond)
+        _, st_partial, _ = self.node.sample(
+            self.noise, g_r1, self.sigmas, self.latent(56),
+            cycles=2, context_frames=22, locked_frames=5, save_checkpoints=False,
+        )
+        self.assertEqual(st_partial["frames"], 124)
+        self.assertEqual(st_partial["cycle_windows"], [56, 90])
+        g_r2 = Guider_Basic(self.patcher.clone())
+        g_r2.set_conds(nl_cond)
+        _, st_resumed, _ = self.node.sample(
+            self.noise, g_r2, self.sigmas, self.latent(56),
+            resume_state=st_partial, cycles=3, context_frames=22, locked_frames=5, save_checkpoints=False,
+        )
+        self.assertEqual(st_resumed["frames"], 141)
+        self.assertEqual(st_resumed["cycle_windows"], [56, 90, 39])
+
 
 if __name__ == "__main__":
     unittest.main()

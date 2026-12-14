@@ -30,13 +30,13 @@ from .continuation import (
     ContinuationPreparation,
     audio_tick,
     av_streams,
-    final_cycle_window,
     frame_count,
     loop_closing_window,
     offset_positions,
     resize_source_masks,
+    resolve_cycle_windows,
     save_state,
-    schedule_closing_extra_frames,
+    schedule_cycle_lengths,
     validate_state,
     window_sources,
 )
@@ -1035,13 +1035,20 @@ class H3FlowContinuationSampler:
         if state and state.get("final_window_frames") is not None and cycles > completed:
             raise ValueError("This checkpoint already ended with a resized final cycle. Resume from a checkpoint before the final cycle to extend it.")
 
-        final_extra = schedule_closing_extra_frames(original_sources)
-        final_has_history = (cycles > 1) or (state is not None)
-        final_window = final_cycle_window(
-            window, context, loop_all=loop_all, extra_frames=final_extra, has_history=final_has_history
+        cycle_windows = resolve_cycle_windows(
+            original_sources, cycles, window, context, loop_all=loop_all, has_initial_history=(state is not None)
         )
+        prior_windows = list(state.get("cycle_windows") or [state["window_frames"]] * completed) if (state and not external_seed_history) else []
+        if prior_windows and len(prior_windows) <= len(cycle_windows):
+            cycle_windows[:len(prior_windows)] = prior_windows
+        raw_custom_lengths = schedule_cycle_lengths(original_sources)
+        has_custom_lengths = raw_custom_lengths is not None or any(w != window for w in cycle_windows[:-1])
+        final_window = cycle_windows[-1] if cycle_windows else window
+        max_window = max(cycle_windows) if cycle_windows else window
         if cycles > completed:
-            original_sources = prepare_prompt_blends(original_sources, cycles, window, context, final_window=final_window)
+            original_sources = prepare_prompt_blends(
+                original_sources, cycles, window, context, cycle_windows=cycle_windows
+            )
         scheduled = any(source.get(SCHEDULE_KEY) for source in original_sources)
         if external_seed_history and scheduled:
             raise ValueError("Use resume_state rather than previous_latent when continuing a multi-cycle schedule.")
@@ -1054,7 +1061,7 @@ class H3FlowContinuationSampler:
                 contexts = [source["cross_attn"] for source in original_sources]
 
         sources = (
-            resize_source_masks(original_sources, video, window, mask_space)
+            resize_source_masks(original_sources, video, max_window, mask_space)
             if (kind in ("regional", "masked") and cycles > max(1, completed))
             else None
         )
@@ -1071,13 +1078,9 @@ class H3FlowContinuationSampler:
         if song_audio is not None and cycles > completed:
             first_start_frame = (state["frames"] - context) if state is not None else 0
             if external_seed_history:
-                total_end_frame = state["frames"] + max(0, cycles - 1) * (window - context) + (final_window - context)
-            elif cycles > 1:
-                # Encode through the full final window (loop or non-loop) so song audio covers any extended ending.
-                last_start_frame = window + (cycles - 2) * (window - context) - context
-                total_end_frame = last_start_frame + final_window
+                total_end_frame = state["frames"] + sum(w - context for w in cycle_windows)
             else:
-                total_end_frame = final_window
+                total_end_frame = cycle_windows[0] + sum(w - context for w in cycle_windows[1:])
             first_tick = audio_tick(first_start_frame)
             last_tick = audio_tick(total_end_frame)
             song_latent, song_origin_tick, song_end_tick = encode_song_span_chunked(
@@ -1090,15 +1093,19 @@ class H3FlowContinuationSampler:
             f"audio {audio_ramp_mode}, cycles {completed} -> {max(cycles, completed)}.",
             "Per-token Diffusion-Forcing ODE (no KSamplerX0Inpaint output averaging).",
         ]
+        if has_custom_lengths:
+            summary = ", ".join(f"{i + 1}={w}f" for i, w in enumerate(cycle_windows))
+            report.append(f"Custom cycle windows: {summary}.")
         if loop_all:
             free_mid = final_window - 2 * context
-            base_closing = loop_closing_window(window, context)
+            base_closing_ref = raw_custom_lengths[-1] if (raw_custom_lengths and len(raw_custom_lengths) >= cycles) else window
+            base_closing = loop_closing_window(base_closing_ref, context)
             delta = final_window - base_closing
             delta_note = f"; {delta:+d}f extra" if delta else ""
             report.append(
                 f"Closing loop window: {final_window}f ({context}f carry + {free_mid}f free + {context}f opening{delta_note})."
             )
-        elif final_window != window:
+        elif final_window != window and not has_custom_lengths:
             delta = final_window - window
             report.append(
                 f"Final cycle window: {final_window}f ({delta:+d}f extra from {window}f)."
@@ -1122,7 +1129,7 @@ class H3FlowContinuationSampler:
         current_guider.model_patcher.model_options = comfy.model_patcher.create_model_options_clone(guider.model_options)
         current_guider.model_options = current_guider.model_patcher.model_options
 
-        with ContinuationPreparation(current_guider.model_patcher, video, audio, max(window, final_window), cache_text=cache_text) as preparation:
+        with ContinuationPreparation(current_guider.model_patcher, video, audio, max_window, cache_text=cache_text) as preparation:
             for index in range(completed, cycles):
                 comfy.model_management.throw_exception_if_processing_interrupted()
                 started = perf_counter()
@@ -1130,7 +1137,7 @@ class H3FlowContinuationSampler:
                 start = state["frames"] - context if has_history else 0
                 is_final = index == cycles - 1
                 closing = loop_all and is_final
-                cycle_window = final_window if is_final else window
+                cycle_window = cycle_windows[index]
 
                 plan = None
                 suffix_plan = None
@@ -1296,11 +1303,15 @@ class H3FlowContinuationSampler:
                     "audio_ramp_mode": audio_ramp_mode,
                     "solver": solver,
                 }
+                if not external_seed_history:
+                    prior_windows = [*prior_windows, cycle_window]
+                    if has_custom_lengths:
+                        new_state["cycle_windows"] = list(prior_windows)
                 if external_seed_history:
                     new_state["initial_frames"] = state["initial_frames"]
                 if closing:
                     new_state.update(loop_closed=True, loop_window_frames=cycle_window, loop_trim_frames=context)
-                elif is_final and cycle_window != window:
+                elif is_final and cycle_window != window and not has_custom_lengths:
                     new_state["final_window_frames"] = cycle_window
                 state = new_state
 
