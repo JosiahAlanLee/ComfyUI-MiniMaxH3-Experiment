@@ -29,9 +29,20 @@ from ..conditioning.prompt_schedule import SCHEDULE_KEY, prepare_prompt_blends, 
 STATE_FORMAT = "h3_experiments_continuation_v1"
 
 
-def loop_closing_window(window, context):
-    """Phase-aligned (5 + 17k) closing window giving at least as many unconstrained middle frames as normal cycles."""
-    return max(2 * int(context) + 29, int(window) + int(context) + 12)
+def loop_closing_window(window, context, extra_frames=0):
+    """Phase-aligned (5 + 17k) closing window giving at least normal-cycle free latitude, plus optional 17f-snapped extra frames."""
+    min_window = 2 * int(context) + 29
+    base_window = max(min_window, int(window) + int(context) + 12)
+    snapped_extra = round(int(extra_frames) / 17) * 17
+    return max(min_window, base_window + snapped_extra)
+
+
+def schedule_closing_extra_frames(sources):
+    for source in sources:
+        schedule = source.get(SCHEDULE_KEY)
+        if isinstance(schedule, dict) and "loop_closing_extra_frames" in schedule:
+            return int(schedule["loop_closing_extra_frames"])
+    return 0
 
 
 def audio_tick(frame):
@@ -467,7 +478,8 @@ class H3ContinuationSampler:
         if state and state.get("loop_closed") and cycles > completed:
             raise ValueError("This loop checkpoint is already closed. Resume from a checkpoint before the closing cycle to extend it.")
         # Phase-aligned (5 + 17k) closing window giving at least normal-cycle free latitude between carried and opening contexts.
-        closing_window = loop_closing_window(window, context) if loop_all else window
+        closing_extra = schedule_closing_extra_frames(original_sources) if loop_all else 0
+        closing_window = loop_closing_window(window, context, extra_frames=closing_extra) if loop_all else window
         if cycles > completed:
             original_sources = prepare_prompt_blends(original_sources, cycles, window, context)
         scheduled = any(source.get(SCHEDULE_KEY) for source in original_sources)
@@ -490,7 +502,7 @@ class H3ContinuationSampler:
         current_guider.model_patcher.model_options = comfy.model_patcher.create_model_options_clone(guider.model_options)
         current_guider.model_options = current_guider.model_patcher.model_options
         # The masked guider refines several distinct branches, including embedding-overlap pairs.
-        with ContinuationPreparation(current_guider.model_patcher, video, audio, window, cache_text=not masked) as preparation:
+        with ContinuationPreparation(current_guider.model_patcher, video, audio, max(window, closing_window), cache_text=not masked) as preparation:
             for index in range(completed, cycles):
                 comfy.model_management.throw_exception_if_processing_interrupted()
                 started = perf_counter()

@@ -46,7 +46,7 @@ def format_timecode(seconds):
     return f"{mins}:{rem:05.2f}"
 
 
-def continuation_total_frames(window_frames, cycles, context_frames, loop_all=False):
+def continuation_total_frames(window_frames, cycles, context_frames, loop_all=False, closing_extra_frames=0):
     """Exact final output frame count (and snapped context) for a flow continuation chain."""
     window = int(window_frames)
     cycles = int(cycles)
@@ -60,7 +60,7 @@ def continuation_total_frames(window_frames, cycles, context_frames, loop_all=Fa
     if loop_all:
         if cycles < 2:
             raise ValueError("loop_all requires at least 2 cycles.")
-        closing_window = loop_closing_window(window, context)
+        closing_window = loop_closing_window(window, context, extra_frames=closing_extra_frames)
         raw_frames = window + (cycles - 2) * (window - context) + (closing_window - context)
         # H3 Loop Output Trim removes the duplicate opening context, matching the non-repeated song span.
         return raw_frames - context, context
@@ -104,6 +104,10 @@ class H3ContinuationAudioSelector:
                 "latent_image": ("LATENT", {
                     "tooltip": "Optional LATENT from H3 FLF Continuation Schedule; when connected, window_frames is read automatically from its video tensor.",
                 }),
+                "closing_extra_frames": ("INT", {
+                    "default": 0, "min": -510, "max": 1020, "step": 17,
+                    "tooltip": "Match H3 Loop Closing Bridge's extra frames when extending or tightening the closing loop cycle.",
+                }),
             },
         }
 
@@ -127,6 +131,7 @@ class H3ContinuationAudioSelector:
         end_time="",
         loop_all=False,
         latent_image=None,
+        closing_extra_frames=0,
     ):
         if latent_image is not None:
             video, _ = av_streams(latent_image)
@@ -134,7 +139,9 @@ class H3ContinuationAudioSelector:
         else:
             window = int(window_frames)
 
-        total_frames, snapped_context = continuation_total_frames(window, cycles, context_frames, loop_all=loop_all)
+        total_frames, snapped_context = continuation_total_frames(
+            window, cycles, context_frames, loop_all=loop_all, closing_extra_frames=closing_extra_frames
+        )
         auto_duration = total_frames / float(FPS)
 
         start_s = parse_time_seconds(start_time, allow_blank=False, label="start_time")

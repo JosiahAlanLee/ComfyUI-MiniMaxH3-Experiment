@@ -11,7 +11,7 @@ import torch
 from comfy_api.latest import _io
 from comfy.patcher_extension import WrappersMP
 from comfy_extras.nodes_minimax_h3 import MiniMaxH3ImageToVideo
-from h3_guider_test.conditioning.flf_chain import H3FLFContinuationSchedule
+from h3_guider_test.conditioning.flf_chain import H3FLFContinuationSchedule, H3LoopClosingBridge
 from h3_guider_test.conditioning.prompt_schedule import SCHEDULE_KEY, prepare_prompt_blends, select_prompts
 from h3_guider_test.sampling import continuation as c
 
@@ -437,6 +437,42 @@ class FLFChainTests(unittest.TestCase):
             torch.testing.assert_close(first, prefix, rtol=0, atol=0)
         self.assertEqual(state["frames"], 90)
         self.assertIn("3 [FLF anchors 72, 89]", report)
+
+    def test_loop_closing_bridge_snaps_extra_frames_and_clamps_without_mutating_input(self):
+        self.assertIn("H3ExperimentsLoopClosingBridge", harness.pack.NODE_CLASS_MAPPINGS)
+        self.assertEqual(
+            harness.pack.NODE_DISPLAY_NAME_MAPPINGS["H3ExperimentsLoopClosingBridge"],
+            "H3 Loop Closing Bridge",
+        )
+        fields = {
+            "image_count": "3",
+            "images": {f"image_{i + 1}": img for i, img in enumerate(self.images)},
+            "prompt_1": "a to b",
+            "prompt_2": "b to c",
+        }
+        positive, _, _ = H3FLFContinuationSchedule.execute(
+            self.clip, self.vae, 96, 64, 56, fields, loop_all=True, loop_prompt="c to a"
+        ).result
+        # Snaps arbitrary values to nearest 17f multiple and does not mutate input schedule.
+        (out_pos,) = H3LoopClosingBridge.execute(positive, extra_frames=30).result
+        self.assertNotIn("loop_closing_extra_frames", positive[0][1][SCHEDULE_KEY])
+        self.assertEqual(out_pos[0][1][SCHEDULE_KEY]["loop_closing_extra_frames"], 34)
+        (out_neg,) = H3LoopClosingBridge.execute(positive, extra_frames=-20).result
+        self.assertEqual(out_neg[0][1][SCHEDULE_KEY]["loop_closing_extra_frames"], -17)
+        # Non-scheduled conditioning passes through cleanly.
+        plain = [[torch.zeros(1, 2, 4), {"pooled_output": None}]]
+        (plain_out,) = H3LoopClosingBridge.execute(plain, extra_frames=34).result
+        self.assertEqual(len(plain_out), 1)
+        self.assertNotIn(SCHEDULE_KEY, plain_out[0][1])
+
+        # Verify loop_closing_window math and floor clamping to 2*context + 29.
+        self.assertEqual(c.loop_closing_window(56, 22), 90)
+        self.assertEqual(c.loop_closing_window(56, 22, extra_frames=17), 107)
+        self.assertEqual(c.loop_closing_window(56, 22, extra_frames=34), 124)
+        self.assertEqual(c.loop_closing_window(56, 22, extra_frames=-17), 73)
+        self.assertEqual(c.loop_closing_window(56, 22, extra_frames=-510), 73)
+        self.assertEqual(c.loop_closing_window(73, 22, extra_frames=17), 124)
+        self.assertEqual(c.loop_closing_window(90, 39, extra_frames=-510), 107)
 
 
 if __name__ == "__main__":

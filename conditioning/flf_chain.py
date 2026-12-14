@@ -161,3 +161,55 @@ class H3FLFContinuationSchedule(io.ComfyNode):
         if not image_count.get("reanchor_junction", True):
             schedule["reanchor_junction"] = False
         return io.NodeOutput([[context, {**metadata, SCHEDULE_KEY: schedule}]], latent, len(entries))
+
+
+class H3LoopClosingBridge(io.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        return io.Schema(
+            node_id="H3ExperimentsLoopClosingBridge",
+            display_name="H3 Loop Closing Bridge",
+            category="MiniMax H3 Experiments/continuation",
+            search_aliases=[
+                "loop closing bridge",
+                "closing loop length",
+                "extra loop frames",
+                "loop bridge",
+            ],
+            description=(
+                "Add or subtract frames on the final loop_all closing cycle relative to the default "
+                "full-latitude closing window (length + context + 12). Insert inline between "
+                "H3 FLF Continuation Schedule and the guider/sampler. Snaps to H3's 17-frame "
+                "temporal grid and clamps to the minimum safe bridge (2 * context + 29)."
+            ),
+            inputs=[
+                io.Conditioning.Input("conditioning"),
+                io.Int.Input(
+                    "extra_frames",
+                    default=0,
+                    min=-510,
+                    max=1020,
+                    step=17,
+                    display_name="extra frames",
+                    tooltip=(
+                        "Extra frames added to (or subtracted from) the final loop_all closing cycle "
+                        "on top of the default full-latitude window. Steps by 17 frames for H3's "
+                        "5 + 17k grid; arbitrary typed values snap to the nearest 17-frame multiple."
+                    ),
+                ),
+            ],
+            outputs=[io.Conditioning.Output(display_name="conditioning")],
+        )
+
+    @classmethod
+    def execute(cls, conditioning, extra_frames=0):
+        snapped = round(int(extra_frames) / 17) * 17
+        updated = []
+        for entry in conditioning:
+            tensor, metadata = entry[0], entry[1]
+            schedule = metadata.get(SCHEDULE_KEY) if isinstance(metadata, dict) else None
+            if isinstance(schedule, dict):
+                updated.append([tensor, {**metadata, SCHEDULE_KEY: {**schedule, "loop_closing_extra_frames": snapped}}])
+            else:
+                updated.append([tensor, dict(metadata) if isinstance(metadata, dict) else metadata])
+        return io.NodeOutput(updated)

@@ -588,6 +588,45 @@ class FlowContinuationTests(unittest.TestCase):
         self.assertEqual(float(seen_short[0][40]), 1.0)
         self.assertEqual(float(seen_short[0][-1]), 1.0)
 
+    def test_loop_closing_bridge_extra_frames_expands_and_tightens_closing_cycle(self):
+        from h3_guider_test.conditioning.flf_chain import H3LoopClosingBridge
+        from h3_guider_test.conditioning.prompt_schedule import SCHEDULE_KEY
+
+        base_cond = [self.unmasked_cond(0)]
+        base_cond[0][1][SCHEDULE_KEY] = {
+            "distribution": "per_cycle",
+            "entries": [self.unmasked_cond(0), self.unmasked_cond(1)],
+            "frame_chain": True,
+            "loop_all": True,
+        }
+        # Default 56f window, 22f context, 2 cycles -> closing=90f -> raw=56+(90-22)=124f
+        # With extra_frames=+34 -> closing=124f -> raw=56+(124-22)=158f
+        (ext_cond,) = H3LoopClosingBridge.execute(base_cond, extra_frames=34).result
+        guider = Guider_Basic(self.patcher.clone())
+        guider.set_conds(ext_cond)
+        out, state, report = self.node.sample(
+            self.noise, guider, self.sigmas, self.latent(56),
+            cycles=2, context_frames=22, locked_frames=5, save_checkpoints=False,
+        )
+        self.assertEqual(state["frames"], 158)
+        self.assertEqual(state["loop_trim_frames"], 22)
+        self.assertTrue(state["loop_closed"])
+        self.assertIn("Closing loop window: 124f (22f carry + 80f free + 22f opening; +34f extra).", report)
+        video, audio = c.av_streams(out)
+        self.assertEqual(c.frame_count(video), 158)
+        self.assertEqual(audio.shape[-1], c.audio_tick(158))
+
+        # With extra_frames=-17 -> closing=73f (floor 2*22+29=73) -> raw=56+(73-22)=107f
+        (tight_cond,) = H3LoopClosingBridge.execute(base_cond, extra_frames=-17).result
+        guider2 = Guider_Basic(self.patcher.clone())
+        guider2.set_conds(tight_cond)
+        _, state2, report2 = self.node.sample(
+            self.noise, guider2, self.sigmas, self.latent(56),
+            cycles=2, context_frames=22, locked_frames=5, save_checkpoints=False,
+        )
+        self.assertEqual(state2["frames"], 107)
+        self.assertIn("Closing loop window: 73f (22f carry + 29f free + 22f opening; -17f extra).", report2)
+
 
 if __name__ == "__main__":
     unittest.main()

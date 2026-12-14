@@ -27,7 +27,7 @@ from .conditioning.reference_blend import H3OmniReferenceBlend
 from .conditioning.embedding_loader import MiniMaxH3EmbeddingLoader, MiniMaxH3PostQwenEmbeddingLoader
 from .conditioning.prompt_schedule import H3ContinuationPromptSchedule
 from .conditioning.continuation_i2v import H3ContinuationI2VSchedule
-from .conditioning.flf_chain import H3FLFContinuationSchedule
+from .conditioning.flf_chain import H3FLFContinuationSchedule, H3LoopClosingBridge
 from .conditioning.gemini_batch import H3GeminiFLFBatch, H3GeminiFLFPair, H3GeminiFLFResults
 from .conditioning.prompt_selector import H3PromptSelector
 from .conditioning.flf_motion import H3FLFMotionContinuity
@@ -73,6 +73,7 @@ NODE_CLASS_MAPPINGS = {
     "H3ExperimentsContinuationPromptSchedule": H3ContinuationPromptSchedule,
     "H3ExperimentsContinuationI2VSchedule": H3ContinuationI2VSchedule,
     "H3ExperimentsFLFContinuationSchedule": H3FLFContinuationSchedule,
+    "H3ExperimentsLoopClosingBridge": H3LoopClosingBridge,
     "H3ExperimentsGeminiFLFBatch": H3GeminiFLFBatch,
     "H3ExperimentsGeminiFLFPair": H3GeminiFLFPair,
     "H3ExperimentsGeminiFLFResults": H3GeminiFLFResults,
@@ -123,6 +124,7 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "H3ExperimentsContinuationPromptSchedule": "H3 Continuation Prompt Schedule (Beta)",
     "H3ExperimentsContinuationI2VSchedule": "H3 Continuation I2V Schedule (Beta)",
     "H3ExperimentsFLFContinuationSchedule": "H3 FLF Continuation Schedule (Beta)",
+    "H3ExperimentsLoopClosingBridge": "H3 Loop Closing Bridge",
     "H3ExperimentsGeminiFLFBatch": "H3 Google Gemini FLF Batch",
     "H3ExperimentsGeminiFLFPair": "H3 Gemini FLF Pair (Internal)",
     "H3ExperimentsGeminiFLFResults": "H3 Gemini FLF Results (Internal)",

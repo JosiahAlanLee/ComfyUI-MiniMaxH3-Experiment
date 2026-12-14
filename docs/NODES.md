@@ -645,6 +645,14 @@ zero for a preservation check, or disable one seam by zeroing both of its edits.
 To reuse C after a restart, replace the refinement node's `connector_c` link
 with another **H3 Load Bridge Clip** and mute the first-pass save node.
 
+- **H3 Loop Closing Bridge** (`H3ExperimentsLoopClosingBridge`, under **MiniMax
+  H3 Experiments / continuation**): optional inline conditioning node placed
+  between `H3 FLF Continuation Schedule` (`positive`) and the guider/sampler to
+  add (or subtract) `extra_frames` on the final `loop_all` closing cycle on top
+  of the default full-latitude bridge (`length + context + 12`). Steps by `17`
+  frames (`5 + 17k` grid); arbitrary typed values snap to the nearest 17-frame
+  multiple and clamp to the minimum safe floor (`2 * context + 29`).
+
 ## H3 FLF Motion Continuity (Beta)
 
 Optional node between **FLF Continuation Schedule** and its guider.

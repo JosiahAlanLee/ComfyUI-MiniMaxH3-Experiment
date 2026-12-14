@@ -35,6 +35,7 @@ from .continuation import (
     offset_positions,
     resize_source_masks,
     save_state,
+    schedule_closing_extra_frames,
     validate_state,
     window_sources,
 )
@@ -1031,7 +1032,8 @@ class H3FlowContinuationSampler:
         if state and state.get("loop_closed") and cycles > completed:
             raise ValueError("This loop checkpoint is already closed.")
 
-        closing_window = loop_closing_window(window, context) if loop_all else window
+        closing_extra = schedule_closing_extra_frames(original_sources) if loop_all else 0
+        closing_window = loop_closing_window(window, context, extra_frames=closing_extra) if loop_all else window
         if cycles > completed:
             original_sources = prepare_prompt_blends(original_sources, cycles, window, context)
         scheduled = any(source.get(SCHEDULE_KEY) for source in original_sources)
@@ -1084,8 +1086,11 @@ class H3FlowContinuationSampler:
         ]
         if loop_all:
             free_mid = closing_window - 2 * context
+            base_closing = loop_closing_window(window, context)
+            delta = closing_window - base_closing
+            delta_note = f"; {delta:+d}f extra" if delta else ""
             report.append(
-                f"Closing loop window: {closing_window}f ({context}f carry + {free_mid}f free + {context}f opening)."
+                f"Closing loop window: {closing_window}f ({context}f carry + {free_mid}f free + {context}f opening{delta_note})."
             )
         if song_audio is not None:
             if song_latent is not None:
