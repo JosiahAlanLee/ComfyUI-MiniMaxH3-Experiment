@@ -490,11 +490,17 @@ and bypass/mute auto-disconnect UX as **H3 Google Gemini FLF Batch**, but calls
 Google AI Studio directly (`generativelanguage.googleapis.com`) using your own
 API key instead of ComfyUI credits — with no Comfy.org account sign-in gate.
 
-- **API key resolution** happens once per uncached image pair, after encoding
-  the images. The optional Windows `tools.gemini_bws` provider takes precedence
-  when configured. A failed Bitwarden lookup stops the request. Installations
-  without a binding check `GEMINI_API_KEY`, then `GOOGLE_API_KEY`, then
-  `ComfyUI/user/h3_gemini_api_key.txt`. The key stays out of the workflow.
+- **API key resolution** happens immediately before each direct HTTP request,
+  after encoding the images. The optional Windows `tools.gemini_bws` provider
+  takes precedence when configured. A failed Bitwarden lookup stops the request.
+  Installations without a binding check `GEMINI_API_KEY`, then `GOOGLE_API_KEY`,
+  then `ComfyUI/user/h3_gemini_api_key.txt`. The key stays out of the workflow
+  and is cleared before any retry sleep.
+- **Transient retry & backoff:** HTTP `408`, `429`, `500`, `502`, `503`, `504`
+  and transient network/timeout errors automatically retry up to 6 attempts with
+  bounded jittered exponential backoff (`4s → 8s → 16s → 32s → 60s`, ±20% jitter,
+  honoring `Retry-After` up to `120s`) while checking ComfyUI cancellation. Non-retryable
+  client/redirect errors (`3xx`, `400`, `401`, `403`, `404`) fail immediately.
 - Supports all Gemini 3 models (`Gemini 3.8 Flash`, `Gemini 3.7 Flash`,
   `Gemini 3.5 Flash`, `Gemini 3.1 Pro`, `Gemini 3.1 Flash-Lite`) plus a
   **Custom model** option for any arbitrary Google AI Studio model ID.

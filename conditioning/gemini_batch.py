@@ -3,13 +3,19 @@
 import asyncio
 import base64
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from decimal import Decimal
+from email.utils import parsedate_to_datetime
 from io import BytesIO
+import logging
+import math
 import os
 from pathlib import Path
+import random
 from urllib.parse import quote
 
 import aiohttp
+import comfy.model_management
 import folder_paths
 import numpy as np
 from PIL import Image
@@ -28,9 +34,17 @@ except ModuleNotFoundError as exc:
     gemini_bws = None
 
 
+logger = logging.getLogger(__name__)
+
 MAX_IMAGES = 100
 GEMINI_API_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/models"
 GEMINI_API_KEY_FILENAME = "h3_gemini_api_key.txt"
+GEMINI_DIRECT_RETRYABLE_STATUS_CODES = (408, 429, 500, 502, 503, 504)
+GEMINI_DIRECT_RETRY_MAX_ATTEMPTS = 6
+GEMINI_DIRECT_RETRY_BASE_DELAY_S = 4.0
+GEMINI_DIRECT_RETRY_MAX_DELAY_S = 60.0
+GEMINI_DIRECT_RETRY_JITTER_RATIO = 0.2
+GEMINI_DIRECT_RETRY_AFTER_CAP_S = 120.0
 GEMINI_DIRECT_MODELS = {
     "Gemini 3.8 Flash": ("gemini-3.8-flash", ["LOW", "MEDIUM", "HIGH"]),
     "Gemini 3.7 Flash": ("gemini-3.7-flash", ["LOW", "MEDIUM", "HIGH"]),
@@ -149,6 +163,62 @@ def _extract_direct_response(payload):
     return "\n".join(texts), total_tokens
 
 
+def _parse_retry_after(value):
+    if value is None:
+        return None
+    raw = str(value).strip()
+    if not raw:
+        return None
+    try:
+        seconds = float(raw)
+        return seconds if math.isfinite(seconds) and seconds > 0 else None
+    except ValueError:
+        pass
+    try:
+        dt = parsedate_to_datetime(raw)
+    except (TypeError, ValueError, IndexError):
+        return None
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    delta = (dt - datetime.now(timezone.utc)).total_seconds()
+    return delta if math.isfinite(delta) and delta > 0 else None
+
+
+def _retry_delay_seconds(retry_number, retry_after=None, random_fn=None):
+    if retry_number <= 0:
+        return 0.0
+    if random_fn is None:
+        random_fn = random.random
+    base = min(
+        GEMINI_DIRECT_RETRY_MAX_DELAY_S,
+        GEMINI_DIRECT_RETRY_BASE_DELAY_S * (2 ** max(0, retry_number - 1)),
+    )
+    try:
+        sample = float(random_fn())
+    except Exception:
+        sample = 0.5
+    if not math.isfinite(sample):
+        sample = 0.5
+    sample = max(0.0, min(1.0, sample))
+    multiplier = 1.0 + ((sample * 2.0) - 1.0) * GEMINI_DIRECT_RETRY_JITTER_RATIO
+    delay = max(0.0, min(GEMINI_DIRECT_RETRY_MAX_DELAY_S, base * multiplier))
+    if retry_after is not None and math.isfinite(retry_after) and retry_after > 0:
+        delay = max(delay, min(GEMINI_DIRECT_RETRY_AFTER_CAP_S, float(retry_after)))
+    return delay
+
+
+async def _sleep_retry_delay(delay_seconds):
+    remaining = float(delay_seconds)
+    while remaining > 0:
+        comfy.model_management.throw_exception_if_processing_interrupted()
+        step = min(1.0, remaining)
+        await asyncio.sleep(step)
+        remaining -= step
+    comfy.model_management.throw_exception_if_processing_interrupted()
+
+
 async def _call_gemini_api_direct(model_id, prompt, images, thinking_level, max_output_tokens, seed):
     parts = [{"text": prompt}]
     for image in images:
@@ -164,17 +234,42 @@ async def _call_gemini_api_direct(model_id, prompt, images, thinking_level, max_
     }
     url = f"{GEMINI_API_BASE_URL}/{quote(model_id, safe='')}:generateContent"
     timeout = aiohttp.ClientTimeout(total=180)
+    data = None
     async with aiohttp.ClientSession(timeout=timeout) as session:
-        headers = {"x-goog-api-key": await asyncio.to_thread(resolve_gemini_api_key)}
-        try:
-            async with session.post(url, headers=headers, json=body, allow_redirects=False) as resp:
-                if not 200 <= resp.status < 300:
-                    raise RuntimeError(f"Google Gemini API returned HTTP {resp.status} for model '{model_id}'.")
-                data = await resp.json(content_type=None)
-        except (aiohttp.ClientError, TimeoutError, ValueError):
-            raise RuntimeError("Google Gemini request failed. Check the connection and model.") from None
-        finally:
-            headers.clear()
+        for attempt in range(1, GEMINI_DIRECT_RETRY_MAX_ATTEMPTS + 1):
+            headers = {"x-goog-api-key": await asyncio.to_thread(resolve_gemini_api_key)}
+            retry_delay = None
+            try:
+                async with session.post(url, headers=headers, json=body, allow_redirects=False) as resp:
+                    status = resp.status
+                    if 200 <= status < 300:
+                        data = await resp.json(content_type=None)
+                        break
+                    if status in GEMINI_DIRECT_RETRYABLE_STATUS_CODES and attempt < GEMINI_DIRECT_RETRY_MAX_ATTEMPTS:
+                        resp_headers = getattr(resp, "headers", None) or {}
+                        retry_after = _parse_retry_after(resp_headers.get("Retry-After"))
+                        retry_delay = _retry_delay_seconds(attempt, retry_after=retry_after)
+                        logger.warning(
+                            "Google Gemini API returned HTTP %s for model '%s' (attempt %d/%d); retrying in %.1fs.",
+                            status, model_id, attempt, GEMINI_DIRECT_RETRY_MAX_ATTEMPTS, retry_delay,
+                        )
+                    else:
+                        suffix = f" after {attempt} attempts" if attempt > 1 else ""
+                        raise RuntimeError(f"Google Gemini API returned HTTP {status} for model '{model_id}'{suffix}.")
+            except (aiohttp.ClientError, TimeoutError, ValueError) as exc:
+                if attempt < GEMINI_DIRECT_RETRY_MAX_ATTEMPTS:
+                    retry_delay = _retry_delay_seconds(attempt)
+                    logger.warning(
+                        "Google Gemini request failed (%s) for model '%s' (attempt %d/%d); retrying in %.1fs.",
+                        type(exc).__name__, model_id, attempt, GEMINI_DIRECT_RETRY_MAX_ATTEMPTS, retry_delay,
+                    )
+                else:
+                    suffix = f" after {attempt} attempts" if attempt > 1 else ""
+                    raise RuntimeError(f"Google Gemini request failed{suffix}. Check the connection and model.") from None
+            finally:
+                headers.clear()
+            if retry_delay is not None:
+                await _sleep_retry_delay(retry_delay)
     return _extract_direct_response(data)
 
 

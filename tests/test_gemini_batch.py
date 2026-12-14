@@ -421,3 +421,107 @@ class GeminiBatchAPITests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaisesRegex(RuntimeError, "HTTP 307") as failure:
                 await self.mod._call_gemini_api_direct("test-model", "test", [], "LOW", 100, 1)
             self.assertNotIn("secret-data", str(failure.exception))
+
+    async def test_direct_request_recovers_from_429_503_and_network_errors_with_backoff(self):
+        attempts = []
+        sleeps = []
+        seen_headers = []
+        responses = [
+            SimpleNamespace(status=429, headers={"Retry-After": "12"}, json=AsyncMock()),
+            SimpleNamespace(status=503, headers={}, json=AsyncMock()),
+            "network_error",
+            SimpleNamespace(
+                status=200,
+                headers={},
+                json=AsyncMock(return_value={
+                    "candidates": [{"content": {"parts": [{"text": "recovered motion"}]}}],
+                    "usageMetadata": {"totalTokenCount": 420},
+                }),
+            ),
+        ]
+
+        @asynccontextmanager
+        async def post(url, *, headers, json, allow_redirects):
+            self.assertFalse(allow_redirects)
+            attempts.append(headers["x-goog-api-key"])
+            seen_headers.append(headers)
+            outcome = responses[len(attempts) - 1]
+            if outcome == "network_error":
+                raise TimeoutError("transient timeout")
+            yield outcome
+
+        async def fake_sleep(delay):
+            # Headers from the failed attempt must already be cleared before sleeping.
+            self.assertEqual(seen_headers[-1], {})
+            sleeps.append(delay)
+
+        keys = [f"key-{i}" for i in range(1, 5)]
+        with (
+            patch.object(self.mod, "resolve_gemini_api_key", side_effect=keys) as resolve,
+            patch.object(self.mod, "_sleep_retry_delay", side_effect=fake_sleep),
+            patch.object(self.mod.random, "random", return_value=0.5),
+            patch.object(self.mod.aiohttp, "ClientSession") as session,
+        ):
+            session.return_value.__aenter__.return_value = SimpleNamespace(post=post)
+            text, tokens = await self.mod._call_gemini_api_direct("gemini-3.8-flash", "prompt", [], "LOW", 100, 1)
+
+        self.assertEqual((text, tokens), ("recovered motion", 420))
+        self.assertEqual(resolve.call_count, 4)
+        self.assertEqual(attempts, keys)
+        # Attempt 1: 429 with Retry-After=12 overrides 4s base; Attempt 2: 503 -> 8s; Attempt 3: timeout -> 16s.
+        self.assertEqual(sleeps, [12.0, 8.0, 16.0])
+        self.assertTrue(all(h == {} for h in seen_headers))
+
+    async def test_direct_request_fails_fast_on_4xx_and_exhausts_persistent_429(self):
+        calls = 0
+
+        @asynccontextmanager
+        async def bad_request(url, **kwargs):
+            nonlocal calls
+            calls += 1
+            yield SimpleNamespace(status=400, headers={}, json=AsyncMock(return_value={"error": {"message": "secret-leak"}}))
+
+        with (
+            patch.object(self.mod, "resolve_gemini_api_key", return_value="secret-leak"),
+            patch.object(self.mod, "_sleep_retry_delay", new_callable=AsyncMock) as sleep_mock,
+            patch.object(self.mod.aiohttp, "ClientSession") as session,
+        ):
+            session.return_value.__aenter__.return_value = SimpleNamespace(post=bad_request)
+            with self.assertRaisesRegex(RuntimeError, r"HTTP 400 for model 'gemini-3\.8-flash'\.") as failure:
+                await self.mod._call_gemini_api_direct("gemini-3.8-flash", "prompt", [], "LOW", 100, 1)
+            self.assertNotIn("secret-leak", str(failure.exception))
+            self.assertEqual(calls, 1)
+            sleep_mock.assert_not_awaited()
+
+        # Persistent 429 exhausts all 6 attempts with bounded exponential delays.
+        rate_calls = 0
+        sleeps = []
+
+        @asynccontextmanager
+        async def always_429(url, **kwargs):
+            nonlocal rate_calls
+            rate_calls += 1
+            yield SimpleNamespace(status=429, headers={}, json=AsyncMock(return_value={"error": {"message": "secret-leak"}}))
+
+        with (
+            patch.object(self.mod, "resolve_gemini_api_key", return_value="secret-leak"),
+            patch.object(self.mod, "_sleep_retry_delay", side_effect=lambda d: sleeps.append(d)),
+            patch.object(self.mod.random, "random", return_value=0.5),
+            patch.object(self.mod.aiohttp, "ClientSession") as session,
+        ):
+            session.return_value.__aenter__.return_value = SimpleNamespace(post=always_429)
+            with self.assertRaisesRegex(RuntimeError, r"HTTP 429 for model 'gemini-3\.8-flash' after 6 attempts\.") as failure:
+                await self.mod._call_gemini_api_direct("gemini-3.8-flash", "prompt", [], "LOW", 100, 1)
+            self.assertNotIn("secret-leak", str(failure.exception))
+        self.assertEqual(rate_calls, 6)
+        self.assertEqual(sleeps, [4.0, 8.0, 16.0, 32.0, 60.0])
+
+    def test_retry_delay_jitter_and_retry_after_bounds(self):
+        self.assertAlmostEqual(self.mod._retry_delay_seconds(1, random_fn=lambda: 0.0), 3.2)
+        self.assertAlmostEqual(self.mod._retry_delay_seconds(1, random_fn=lambda: 1.0), 4.8)
+        self.assertAlmostEqual(self.mod._retry_delay_seconds(5, random_fn=lambda: 1.0), 60.0)
+        self.assertAlmostEqual(self.mod._retry_delay_seconds(1, retry_after=45.0, random_fn=lambda: 0.5), 45.0)
+        self.assertAlmostEqual(self.mod._retry_delay_seconds(1, retry_after=999.0, random_fn=lambda: 0.5), 120.0)
+        self.assertEqual(self.mod._parse_retry_after("15"), 15.0)
+        self.assertIsNone(self.mod._parse_retry_after("0"))
+        self.assertIsNone(self.mod._parse_retry_after("not-a-date"))
