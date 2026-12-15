@@ -743,6 +743,111 @@ class FlowContinuationTests(unittest.TestCase):
         self.assertEqual(st_resumed["frames"], 141)
         self.assertEqual(st_resumed["cycle_windows"], [56, 90, 39])
 
+    def test_flow_bridge_conditioning_and_three_clip_chain(self):
+        bridge_cond_node = harness.pack.NODE_CLASS_MAPPINGS["H3ExperimentsFlowBridgeConditioning"]()
+        bridge_node = harness.pack.NODE_CLASS_MAPPINGS["H3ExperimentsFlowBridgeSampler"]()
+
+        class FakeClip:
+            def __init__(self):
+                self.calls = []
+
+            def tokenize(self, prompt, images=None):
+                self.calls.append((prompt, [tuple(img.shape) for img in (images or [])]))
+                return {"prompt": prompt, "images": images or []}
+
+            def encode_from_tokens_scheduled(self, tokens):
+                return [[torch.zeros((1, 4, 8)), {"minimax_token_tags": torch.ones(4, dtype=torch.long)}]]
+
+        class FakeVae:
+            def encode(self, image):
+                return torch.ones((1, 24, 1, image.shape[1] // 16, image.shape[2] // 16))
+
+        clip = FakeClip()
+        # 58 frames snaps down to 56 (index 55) matching H3EncodeAVLatent.
+        clip_a_imgs = torch.zeros((58, 64, 96, 3))
+        clip_a_imgs[55] = 0.75
+        clip_b_imgs = torch.full((48, 64, 96, 3), 0.25)
+
+        pos, a_last, b_first = bridge_cond_node.encode(
+            clip, "smooth right track", width=64, height=64,
+            clip_a_images=clip_a_imgs, clip_b_images=clip_b_imgs, bind_frames=False,
+        )
+        self.assertEqual(len(clip.calls), 1)
+        self.assertEqual(clip.calls[0][1], [(1, 64, 64, 3), (1, 64, 64, 3)])
+        self.assertAlmostEqual(float(a_last.mean().item()), 0.75, places=2)
+        self.assertAlmostEqual(float(b_first.mean().item()), 0.25, places=2)
+        self.assertNotIn("minimax_keyframes", pos[0][1])
+
+        pos_bound, _, _ = bridge_cond_node.encode(
+            clip, "bound", width=64, height=64,
+            clip_a_images=clip_a_imgs, clip_b_images=clip_b_imgs,
+            vae=FakeVae(), bind_frames=True, window_frames=73, context_frames=22,
+        )
+        kfs = pos_bound[0][1]["minimax_keyframes"]
+        self.assertEqual([kf["resolved_frame_index"] for kf in kfs], [21, 51])
+
+        # Chain 3 clips matching C18 (56f) -> 29f bridge -> C19 (56f) -> 29f bridge -> C20 (39f) = 209f
+        def make_clip(frames, val):
+            vt = c.video_latent_t(frames)
+            at = c.audio_tick(frames)
+            v = torch.full((1, 24, vt, 4, 6), float(val), dtype=torch.float32)
+            a = torch.full((1, 32, 2, at), float(val) * 0.5, dtype=torch.float32)
+            return {"samples": comfy.nested_tensor.NestedTensor((v, a))}
+
+        c1 = make_clip(56, 1.0)
+        c2 = make_clip(56, 2.0)
+        c3 = make_clip(39, 3.0)
+
+        g1 = Guider_Basic(self.patcher.clone())
+        g1.set_conds([self.unmasked_cond(0)])
+        seq12, win12, rep12 = bridge_node.sample(
+            self.noise, g1, self.sigmas, c1, c2,
+            window_frames=73, context_frames=22, locked_frames=5,
+        )
+        v12, a12 = c.av_streams(seq12)
+        w12_v, _ = c.av_streams(win12)
+        self.assertEqual(c.frame_count(w12_v), 73)
+        self.assertEqual(c.frame_count(v12), 141)
+        self.assertEqual(a12.shape[-1], c.audio_tick(141))
+        # Untouched c1 body and locked c1 prefix (first 12 latents of 17: 10 body + 2 locked) stay 1.0.
+        self.assertTrue(torch.allclose(v12[:, :, :12], torch.full((1, 24, 12, 4, 6), 1.0)))
+        # Untouched c2 locked suffix + body (last 12 latents of 17) stay 2.0.
+        self.assertTrue(torch.allclose(v12[:, :, -12:], torch.full((1, 24, 12, 4, 6), 2.0)))
+        self.assertIn("clip_a 56f + 29f generated + clip_b 56f = 141f", rep12)
+
+        # Chain Bridge 2: (c1+B1+c2) 141f + 29f bridge + c3 39f = 209f
+        g2 = Guider_Basic(self.patcher.clone())
+        g2.set_conds([self.unmasked_cond(1)])
+        seq123, win23, rep23 = bridge_node.sample(
+            self.noise, g2, self.sigmas, seq12, c3,
+            window_frames=73, context_frames=22, locked_frames=5,
+        )
+        v123, a123 = c.av_streams(seq123)
+        self.assertEqual(c.frame_count(v123), 209)
+        self.assertEqual(a123.shape[-1], c.audio_tick(209))
+        self.assertTrue(torch.allclose(v123[:, :, :12], torch.full((1, 24, 12, 4, 6), 1.0)))
+        self.assertTrue(torch.allclose(v123[:, :, -7:], torch.full((1, 24, 7, 4, 6), 3.0)))
+        self.assertIn("clip_a 141f + 29f generated + clip_b 39f = 209f", rep23)
+
+        # Edge cases: locked_frames=0 and locked_frames=22 both stitch cleanly to exact 141f.
+        for lock_f in (0, 22):
+            ge = Guider_Basic(self.patcher.clone())
+            ge.set_conds([self.unmasked_cond(0)])
+            seq_e, _, _ = bridge_node.sample(
+                self.noise, ge, self.sigmas, c1, c2,
+                window_frames=73, context_frames=22, locked_frames=lock_f,
+            )
+            ve, ae = c.av_streams(seq_e)
+            self.assertEqual(c.frame_count(ve), 141)
+            self.assertEqual(ae.shape[-1], c.audio_tick(141))
+
+        # Clip shorter than context_frames raises clearly.
+        with self.assertRaises(ValueError):
+            bridge_node.sample(
+                self.noise, g1, self.sigmas, make_clip(5, 1.0), c2,
+                window_frames=73, context_frames=22, locked_frames=5,
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

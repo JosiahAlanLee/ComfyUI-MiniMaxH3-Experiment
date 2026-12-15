@@ -378,6 +378,32 @@ completely unchanged.
   a wider free/ramped audio bridge between the outer locked edges so H3 can
   musically connect the track's outgoing tail back into its opening.
 
+## H3 Flow Bridge Sampler & Conditioning (Beta)
+
+**H3 Flow Bridge Sampler (Beta)** (`H3ExperimentsFlowBridgeSampler`) and
+**H3 Flow Bridge Conditioning (Beta)** (`H3ExperimentsFlowBridgeConditioning`,
+both under **MiniMax H3 Experiments / continuation**) extend our Diffusion-Forcing
+ODE continuation math to **two-sided bridging between any two clean H3 AV latents**
+— including real camera footage encoded with `H3 Encode AV Latent (Beta)` or
+previously generated clips — without requiring `.h3.safetensors` sidecars or
+`KSamplerX0Inpaint` averaging.
+
+- **Two-sided Diffusion-Forcing ramp:** carries `context_frames` (any H3 `5 + 17k`
+  boundary, e.g. `22` frames) from the tail of `clip_a` and head of `clip_b`, locks
+  the outer `locked_frames` (`m=0`) on both sides, and evolves the inner ramps and
+  unconstrained middle (`window_frames - 2 * context_frames`, e.g. `80f` on a `124f`
+  window) along exact rectified-flow trajectories with exact 40 Hz audio tick alignment.
+- **Chainable:** connect `full_sequence` directly into the next `H3 Flow Bridge
+  Sampler`'s `clip_a` to bridge 3+ real or generated clips into one continuous
+  decode. `bridge_window` exposes the standalone sampled window for isolated seam
+  review.
+- **Clean endpoint conditioning (`H3 Flow Bridge Conditioning`):** extracts `clip_a`'s
+  exact last H3-snapped encoded frame and `clip_b`'s opening frame for Qwen visual
+  context without placing conflicting still-image VAE anchors at frames `0 / -1`
+  (`bind_frames=False` default; enable `bind_frames=True` to optionally place timed
+  still guides at the exact seam frames `context_frames - 1` and
+  `window_frames - context_frames`).
+
 ## H3 Continuation Sampler (Beta)
 
 Replace `SamplerCustomAdvanced` after either regional guider or **H3 Masked

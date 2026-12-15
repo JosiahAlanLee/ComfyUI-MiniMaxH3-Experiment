@@ -265,3 +265,30 @@ test("flow continuation sampler steps locked_frames through H3 token boundaries 
     locked.setValue(35);
     assert.equal(locked.value, 35);
 });
+
+test("flow bridge sampler snaps window_frames, context_frames, and locked_frames together", async () => {
+    const widget = (name, value, min = 0) => ({name, value, options: {min, max: 9999}, onClick(){},
+        setValue(value){ this.value = value; this.callback(value); }});
+    const node = {widgets: [widget("window_frames", 73, 22), widget("context_frames", 22, 5), widget("locked_frames", 5, 0)],
+        pos: [0, 0], size: [300, 100], inputs: [], setDirtyCanvas(){}};
+    function FlowBridge(){}
+    await globalThis.h3Extensions[0].beforeRegisterNodeDef(FlowBridge, {name: "H3ExperimentsFlowBridgeSampler"});
+    FlowBridge.prototype.onNodeCreated.call(node);
+    const [win, context, locked] = node.widgets;
+    // window_frames minimum for context=22 is 2*22+12 = 56
+    win.decrementValue({});
+    assert.equal(win.value, 56);
+    win.decrementValue({});
+    assert.equal(win.value, 56);
+    win.incrementValue({});
+    assert.equal(win.value, 73);
+    // Raising context to 39 raises window minimum to 2*39+12 = 90
+    context.incrementValue({});
+    assert.equal(context.value, 39);
+    assert.equal(win.value, 90);
+    // locked_frames snaps through valid boundaries
+    locked.setValue(6);
+    assert.equal(locked.value, 5);
+    locked.incrementValue({});
+    assert.equal(locked.value, 9);
+});

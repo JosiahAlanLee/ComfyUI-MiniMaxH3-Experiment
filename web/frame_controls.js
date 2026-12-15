@@ -59,7 +59,7 @@ function steppedBoundaries(node, widget, values, changed) {
 app.registerExtension({
     name: "H3Experiments.FrameControls",
     async beforeRegisterNodeDef(nodeType, nodeData) {
-        if (!["H3ExperimentsContinuationSampler", "H3ExperimentsFlowContinuationSampler", "H3ExperimentsFLFMotionContinuity",
+        if (!["H3ExperimentsContinuationSampler", "H3ExperimentsFlowContinuationSampler", "H3ExperimentsFlowBridgeSampler", "H3ExperimentsFLFMotionContinuity",
             "H3ExperimentsPrepareBridge", "H3ExperimentsPrepareAVSeamRefinement",
             "H3ExperimentsFLFSeamChainSampler", "H3ExperimentsLatentBridgeChainSampler", "H3ExperimentsSegmentChainSampler"].includes(nodeData.name)) return;
         if (nodeData.name === "H3ExperimentsContinuationSampler") {
@@ -132,15 +132,26 @@ app.registerExtension({
                     steppedWidget(this, inset, snap, (value, direction) => snap(
                         (direction > 0 ? Math.floor(value / 17) + 1 : Math.ceil(value / 17) - 1) * 17));
                 }
-            } else if (nodeData.name === "H3ExperimentsFlowContinuationSampler") {
+            } else if (["H3ExperimentsFlowContinuationSampler", "H3ExperimentsFlowBridgeSampler"].includes(nodeData.name)) {
+                const windowWidget = this.widgets.find(w => w.name === "window_frames");
                 const context = this.widgets.find(w => w.name === "context_frames");
                 const locked = this.widgets.find(w => w.name === "locked_frames");
                 const snapContext = value => Math.min(9984, 5 + 17 * Math.max(0, Math.floor((value - 5) / 17 + .5)));
+                const snapWindow = value => {
+                    const minWin = 2 * snapContext(context.value) + 12;
+                    return Math.min(3592, Math.max(minWin, 5 + 17 * Math.max(1, Math.floor((value - 5) / 17 + .5))));
+                };
                 const values = () => headBoundaries(this.inputs?.some(i => i.name === "context_frames" && i.link != null)
                     ? 9984 : snapContext(context.value));
                 const syncLocked = () => {
+                    if (windowWidget && Number.isFinite(windowWidget.value)) windowWidget.value = snapWindow(windowWidget.value);
                     if (Number.isFinite(locked.value)) locked.value = nearest(locked.value, values());
                 };
+                if (windowWidget) {
+                    windowWidget.options.step = 170;
+                    windowWidget.options.step2 = 17;
+                    steppedWidget(this, windowWidget, snapWindow, (value, direction) => snapWindow(value + direction * 17));
+                }
                 context.options.step = 170;
                 context.options.step2 = 17;
                 steppedWidget(this, context, snapContext, (value, direction) => snapContext(value + direction * 17), syncLocked);

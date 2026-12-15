@@ -8,7 +8,11 @@ from .sampling.masked_guider import H3MaskedConditioningGuider
 from .sampling.regional_attention import H3RegionalAttentionGuider
 from .sampling.regional_interaction import H3RegionalInteractionGuider
 from .sampling.continuation import H3ContinuationSampler, H3LoadContinuationState
-from .sampling.flow_continuation import H3FlowContinuationSampler
+from .sampling.flow_continuation import (
+    H3FlowBridgeConditioning,
+    H3FlowBridgeSampler,
+    H3FlowContinuationSampler,
+)
 from .sampling.custom_sigmas import H3CustomSigmas
 from .sampling.bypass_lora import H3BypassLoRA
 from .sampling.modality_lora import H3ModalityLoRA
@@ -75,6 +79,8 @@ NODE_CLASS_MAPPINGS = {
     "H3ExperimentsRegionalInteractionGuider": H3RegionalInteractionGuider,
     "H3ExperimentsContinuationSampler": H3ContinuationSampler,
     "H3ExperimentsFlowContinuationSampler": H3FlowContinuationSampler,
+    "H3ExperimentsFlowBridgeConditioning": H3FlowBridgeConditioning,
+    "H3ExperimentsFlowBridgeSampler": H3FlowBridgeSampler,
     "H3ExperimentsLoadContinuationState": H3LoadContinuationState,
     "H3ExperimentsContinuationPromptSchedule": H3ContinuationPromptSchedule,
     "H3ExperimentsContinuationI2VSchedule": H3ContinuationI2VSchedule,
@@ -128,6 +134,8 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "H3ExperimentsRegionalInteractionGuider": "H3 Regional Interaction Guider (Beta)",
     "H3ExperimentsContinuationSampler": "H3 Continuation Sampler (Beta)",
     "H3ExperimentsFlowContinuationSampler": "H3 Flow Continuation Sampler (Beta)",
+    "H3ExperimentsFlowBridgeConditioning": "H3 Flow Bridge Conditioning (Beta)",
+    "H3ExperimentsFlowBridgeSampler": "H3 Flow Bridge Sampler (Beta)",
     "H3ExperimentsLoadContinuationState": "H3 Load Continuation State (Beta)",
     "H3ExperimentsContinuationPromptSchedule": "H3 Continuation Prompt Schedule (Beta)",
     "H3ExperimentsContinuationI2VSchedule": "H3 Continuation I2V Schedule (Beta)",

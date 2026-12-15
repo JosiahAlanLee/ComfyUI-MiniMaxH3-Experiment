@@ -14,6 +14,7 @@ import comfy.nested_tensor
 import comfy.sampler_helpers
 import comfy.samplers
 import comfy.utils
+import node_helpers
 from comfy.ldm.minimax.model import (
     FRAME_PER_TOKEN,
     FRAME_RESCALE,
@@ -509,6 +510,8 @@ def build_flow_prefix_target(
     ramp_start_denoise=0.15,
     ramp_end_denoise=0.90,
     audio_ramp_mode="match_video",
+    *,
+    audio_window_ticks=None,
 ):
     """Carry the exact AV tail into the start of the next window with a per-frame Diffusion-Forcing ramp."""
     video, audio = av_streams(template)
@@ -520,7 +523,8 @@ def build_flow_prefix_target(
     a_prev = prev_audio.shape[-1]
     a_end = audio_tick(start_frame + window)
     audio_steps = a_prev - a_start
-    audio_window_ticks = a_end - a_start
+    if audio_window_ticks is None:
+        audio_window_ticks = a_end - a_start
     if audio_steps < 1 or audio_steps > audio_window_ticks:
         raise ValueError("Carried audio context does not fit inside the flow continuation window.")
 
@@ -699,6 +703,54 @@ def check_flow_loop_suffix(history, result, context, suffix_plan):
     v_err = (curr_v - prev_v).abs().max().item() if prev_v.numel() else 0.0
     a_err = (curr_a - prev_a).abs().max().item() if prev_a.numel() else 0.0
     return v_err, a_err
+
+
+def stitch_flow_bridge(clip_a, sampled, clip_b, plan, suffix_plan):
+    """Verify both locked bridge boundaries and splice [clip_a | bridge | clip_b] into one AV latent."""
+    a_video, a_audio = av_streams(clip_a)
+    b_video, b_audio = av_streams(clip_b)
+    s_video, s_audio = av_streams(sampled)
+
+    vt_c = plan["video_steps"]
+    at_left = plan["audio_steps"]
+    fixed_v_left, edit_v_left = plan["locked_v"], plan["editable_v"]
+    fixed_a_left, edit_a_left = plan["locked_a"], plan["editable_a"]
+
+    fixed_v_right, edit_v_right = suffix_plan["opening_locked_v"], suffix_plan["opening_editable_v"]
+    fixed_a_right, edit_a_right = suffix_plan["opening_locked_a"], suffix_plan["opening_editable_a"]
+    at_right = fixed_a_right + edit_a_right
+
+    old_a_v = a_video[:, :, -vt_c:][:, :, :fixed_v_left].to(s_video)
+    old_a_a = a_audio[..., -at_left:][..., :fixed_a_left].to(s_audio)
+    pre_v_err = (s_video[:, :, :fixed_v_left] - old_a_v).abs().max().item() if fixed_v_left else 0.0
+    pre_a_err = (s_audio[..., :fixed_a_left] - old_a_a).abs().max().item() if fixed_a_left else 0.0
+    if fixed_v_left and not torch.allclose(s_video[:, :, :fixed_v_left], old_a_v, rtol=1e-5, atol=1e-5):
+        raise RuntimeError("H3 flow bridge changed the locked clip_a video prefix.")
+    if fixed_a_left and not torch.allclose(s_audio[..., :fixed_a_left], old_a_a, rtol=1e-5, atol=1e-5):
+        raise RuntimeError("H3 flow bridge changed the locked clip_a audio prefix.")
+
+    old_b_v = b_video[:, :, edit_v_right:vt_c].to(s_video)
+    old_b_a = b_audio[..., edit_a_right:at_right].to(s_audio)
+    cur_b_v = s_video[:, :, -vt_c:][:, :, edit_v_right:]
+    cur_b_a = s_audio[..., -at_right:][..., edit_a_right:]
+    suf_v_err = (cur_b_v - old_b_v).abs().max().item() if fixed_v_right else 0.0
+    suf_a_err = (cur_b_a - old_b_a).abs().max().item() if fixed_a_right else 0.0
+    if fixed_v_right and not torch.allclose(cur_b_v, old_b_v, rtol=1e-5, atol=1e-5):
+        raise RuntimeError("H3 flow bridge changed the locked clip_b video suffix.")
+    if fixed_a_right and not torch.allclose(cur_b_a, old_b_a, rtol=1e-5, atol=1e-5):
+        raise RuntimeError("H3 flow bridge changed the locked clip_b audio suffix.")
+
+    stitched_v = torch.cat((
+        a_video[:, :, :a_video.shape[2] - edit_v_left].to(s_video),
+        s_video[:, :, fixed_v_left:s_video.shape[2] - fixed_v_right],
+        b_video[:, :, edit_v_right:].to(s_video),
+    ), dim=2).contiguous()
+    stitched_a = torch.cat((
+        a_audio[..., :a_audio.shape[-1] - edit_a_left].to(s_audio),
+        s_audio[..., fixed_a_left:s_audio.shape[-1] - fixed_a_right],
+        b_audio[..., edit_a_right:].to(s_audio),
+    ), dim=-1).contiguous()
+    return {"samples": comfy.nested_tensor.NestedTensor((stitched_v, stitched_a))}, pre_v_err, pre_a_err, suf_v_err, suf_a_err
 
 
 class _FlowContinuationSamplerImpl(comfy.samplers.Sampler):
@@ -1338,3 +1390,277 @@ class H3FlowContinuationSampler:
                 logging.info("[H3 flow continuation] %s", line)
 
         return (state["latent"], state, "\n".join(report))
+
+
+def _snap_bridge_grid(value, minimum):
+    v = max(int(minimum), int(value))
+    return 5 + max(0, round((v - 5) / 17)) * 17
+
+
+def _resize_bridge_frame(image, width, height, resize_mode):
+    frame = image[:1, ..., :3]
+    if frame.shape[2] == width and frame.shape[1] == height:
+        return frame
+    crop = "center" if resize_mode == "center_crop" else "disabled"
+    samples = frame.movedim(-1, 1)
+    samples = comfy.utils.common_upscale(samples, width, height, "lanczos", crop)
+    return samples.movedim(1, -1)
+
+
+class H3FlowBridgeConditioning:
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "clip": ("CLIP",),
+                "prompt": ("STRING", {
+                    "default": "", "multiline": True, "dynamicPrompts": True,
+                    "tooltip": "Motion prompt describing how clip_a transitions smoothly into clip_b.",
+                }),
+                "width": ("INT", {"default": 896, "min": 32, "max": 16384, "step": 32}),
+                "height": ("INT", {"default": 672, "min": 32, "max": 16384, "step": 32}),
+            },
+            "optional": {
+                "clip_a_images": ("IMAGE", {
+                    "tooltip": "Source frames of clip_a. Uses its last H3-snapped frame for Qwen visual context.",
+                }),
+                "clip_b_images": ("IMAGE", {
+                    "tooltip": "Source frames of clip_b. Uses its first frame for Qwen visual context.",
+                }),
+                "vae": ("VAE", {
+                    "tooltip": "MiniMax H3 Video VAE, only required when bind_frames is enabled.",
+                }),
+                "bind_frames": ("BOOLEAN", {
+                    "default": False,
+                    "tooltip": "Off (recommended): Qwen sees both endpoint images without injecting frozen still-image VAE anchors over the moving real-video tails. On: adds timed H3 still guides at the exact seam frames.",
+                }),
+                "window_frames": ("INT", {"default": 73, "min": 22, "max": 3600, "step": 17}),
+                "context_frames": ("INT", {"default": 22, "min": 5, "max": 9999, "step": 17}),
+                "resize_mode": (["center_crop", "stretch"], {"default": "center_crop"}),
+                "max_frames_a": ("INT", {
+                    "default": 124, "min": 5, "max": 3600, "step": 1,
+                    "tooltip": "Match H3 Encode AV Latent's max_frames for clip_a so the outgoing endpoint matches its exact last encoded frame.",
+                }),
+            },
+        }
+
+    RETURN_TYPES = ("CONDITIONING", "IMAGE", "IMAGE")
+    RETURN_NAMES = ("positive", "a_last_frame", "b_first_frame")
+    FUNCTION = "encode"
+    CATEGORY = "MiniMax H3 Experiments/continuation"
+    DESCRIPTION = (
+        "Encode Qwen visual+text conditioning for H3 Flow Bridge Sampler using clip_a's final encoded frame "
+        "and clip_b's opening frame, without conflicting still-image VAE anchors at window frame 0/-1."
+    )
+
+    def encode(
+        self,
+        clip,
+        prompt,
+        width=896,
+        height=672,
+        clip_a_images=None,
+        clip_b_images=None,
+        vae=None,
+        bind_frames=False,
+        window_frames=73,
+        context_frames=22,
+        resize_mode="center_crop",
+        max_frames_a=124,
+    ):
+        images = []
+        a_out = None
+        b_out = None
+
+        if clip_a_images is not None:
+            count = min(int(clip_a_images.shape[0]), int(max_frames_a))
+            if count >= 5:
+                snapped = 5 + ((count - 5) // 17) * 17
+                a_frame = clip_a_images[snapped - 1:snapped]
+            else:
+                a_frame = clip_a_images[-1:]
+            a_out = _resize_bridge_frame(a_frame, int(width), int(height), resize_mode)
+            images.append(a_out)
+
+        if clip_b_images is not None:
+            b_out = _resize_bridge_frame(clip_b_images[:1], int(width), int(height), resize_mode)
+            images.append(b_out)
+
+        positive = clip.encode_from_tokens_scheduled(clip.tokenize(prompt, images=images))
+
+        if bind_frames:
+            if vae is None:
+                raise ValueError("H3 Flow Bridge Conditioning requires vae when bind_frames is enabled.")
+            context = _snap_bridge_grid(context_frames, 5)
+            window = _snap_bridge_grid(window_frames, 2 * context + 12)
+            keyframes = []
+            if a_out is not None:
+                keyframes.append({"resolved_frame_index": context - 1, "latent": vae.encode(a_out)})
+            if b_out is not None:
+                keyframes.append({"resolved_frame_index": window - context, "latent": vae.encode(b_out)})
+            if keyframes:
+                positive = node_helpers.conditioning_set_values(positive, {"minimax_keyframes": keyframes})
+
+        blank = torch.zeros((1, int(height), int(width), 3), dtype=torch.float32)
+        return (positive, a_out if a_out is not None else blank, b_out if b_out is not None else blank)
+
+
+class H3FlowBridgeSampler:
+    @classmethod
+    def INPUT_TYPES(cls):
+        return {
+            "required": {
+                "noise": ("NOISE",),
+                "guider": ("GUIDER",),
+                "sigmas": ("SIGMAS",),
+                "clip_a": ("LATENT", {
+                    "tooltip": "Outgoing clean H3 AV latent (from H3 Encode AV Latent or a prior H3 Flow Bridge Sampler).",
+                }),
+                "clip_b": ("LATENT", {
+                    "tooltip": "Incoming clean H3 AV latent (from H3 Encode AV Latent).",
+                }),
+                "window_frames": ("INT", {
+                    "default": 73, "min": 22, "max": 3600, "step": 17,
+                    "tooltip": "Bridge sampling window on H3's 5+17k grid. With context_frames=22, window_frames=73 gives 22f clip_a tail + 29f generated bridge + 22f clip_b head.",
+                }),
+                "context_frames": ("INT", {
+                    "default": 22, "min": 5, "max": 9999, "step": 17,
+                    "tooltip": "Carried AV overlap from each clip on H3's 5+17k grid (5, 22, 39, ...).",
+                }),
+                "locked_frames": ("INT", {
+                    "default": 5, "min": 0, "max": 9999,
+                    "tooltip": "Outer boundary frames held strictly locked (m=0) on each side of the bridge for seamless latent splicing.",
+                }),
+                "ramp_curve": (["cosine", "linear", "ease_in", "ease_out", "flat"], {"default": "cosine"}),
+                "ramp_start_denoise": ("FLOAT", {"default": 0.15, "min": 0.0, "max": 1.0, "step": 0.01, "display": "slider"}),
+                "ramp_end_denoise": ("FLOAT", {"default": 0.90, "min": 0.0, "max": 1.0, "step": 0.01, "display": "slider"}),
+                "audio_ramp_mode": (["match_video", "locked_context", "free_after_locked"], {"default": "match_video"}),
+                "solver": (["euler", "heun"], {"default": "euler"}),
+            },
+        }
+
+    RETURN_TYPES = ("LATENT", "LATENT", "STRING")
+    RETURN_NAMES = ("full_sequence", "bridge_window", "report")
+    FUNCTION = "sample"
+    CATEGORY = "MiniMax H3 Experiments/continuation"
+    DESCRIPTION = (
+        "Two-sided Diffusion-Forcing rectified-flow bridge between any two clean H3 AV latents (real VAE-encoded "
+        "clips or generated clips). Chain full_sequence into the next clip_a to connect 3+ clips seamlessly."
+    )
+
+    def sample(
+        self,
+        noise,
+        guider,
+        sigmas,
+        clip_a,
+        clip_b,
+        window_frames=73,
+        context_frames=22,
+        locked_frames=5,
+        ramp_curve="cosine",
+        ramp_start_denoise=0.15,
+        ramp_end_denoise=0.90,
+        audio_ramp_mode="match_video",
+        solver="euler",
+    ):
+        _guider_kind(guider)
+        model_obj = guider.model_patcher.get_model_object("diffusion_model")
+        if not isinstance(model_obj, MiniMaxH3Model):
+            raise ValueError("H3 Flow Bridge Sampler requires a native MiniMax H3 model.")
+        if sigmas.numel() < 2 or float(sigmas[-1].item()) != 0.0:
+            raise ValueError("H3 flow bridge requires a sigma schedule ending at 0.")
+
+        a_video, a_audio = av_streams(clip_a)
+        b_video, b_audio = av_streams(clip_b)
+        a_frames = frame_count(a_video)
+        b_frames = frame_count(b_video)
+        if a_video.shape[:2] + a_video.shape[3:] != b_video.shape[:2] + b_video.shape[3:]:
+            raise ValueError("clip_a and clip_b must share the same canvas size.")
+        if a_audio.shape[-1] != audio_tick(a_frames) or b_audio.shape[-1] != audio_tick(b_frames):
+            raise ValueError("clip_a and clip_b audio lengths must match their video frame counts.")
+
+        context = _snap_bridge_grid(context_frames, 5)
+        if a_frames < context or b_frames < context:
+            raise ValueError(
+                f"Both clips must have at least context_frames={context} frames "
+                f"(got clip_a={a_frames}f, clip_b={b_frames}f)."
+            )
+        min_window = 2 * context + 12
+        window = _snap_bridge_grid(window_frames, min_window)
+        gap = window - 2 * context
+        total_frames = a_frames + gap + b_frames
+
+        start = a_frames - context
+        carried_a = a_audio.shape[-1] - audio_tick(start)
+        open_a = audio_tick(context)
+        win_ticks = audio_tick(total_frames) - a_audio.shape[-1] - b_audio.shape[-1] + carried_a + open_a
+        if win_ticks < carried_a + open_a:
+            raise ValueError("Bridge window audio length is too short for the requested context.")
+
+        common_v_dtype = torch.promote_types(a_video.dtype, b_video.dtype)
+        common_a_dtype = torch.promote_types(a_audio.dtype, b_audio.dtype)
+        template = {
+            "samples": comfy.nested_tensor.NestedTensor((
+                a_video.new_zeros((1, 24, video_latent_t(window), *a_video.shape[3:]), dtype=common_v_dtype),
+                a_audio.new_zeros((1, 32, 2, win_ticks), dtype=common_a_dtype),
+            ))
+        }
+        target, plan = build_flow_prefix_target(
+            template,
+            clip_a,
+            start,
+            window,
+            context,
+            locked_frames,
+            ramp_curve=ramp_curve,
+            ramp_start_denoise=ramp_start_denoise,
+            ramp_end_denoise=ramp_end_denoise,
+            audio_ramp_mode=audio_ramp_mode,
+            audio_window_ticks=win_ticks,
+        )
+        suffix_plan = apply_flow_loop_suffix(
+            target,
+            clip_b,
+            context,
+            locked_frames,
+            ramp_curve=ramp_curve,
+            ramp_start_denoise=ramp_start_denoise,
+            ramp_end_denoise=ramp_end_denoise,
+            audio_ramp_mode=audio_ramp_mode,
+        )
+
+        flow_sampler = _FlowContinuationSamplerImpl(solver=solver)
+        steps = sigmas.numel() - 1
+        progress = comfy.utils.ProgressBar(steps)
+
+        def callback(step, x0, x, total_steps):
+            progress.update_absolute(step + 1)
+
+        started = perf_counter()
+        samples = guider.sample(
+            noise.generate_noise(target),
+            target["samples"],
+            flow_sampler,
+            sigmas,
+            denoise_mask=target.get("noise_mask"),
+            callback=callback,
+            disable_pbar=True,
+            seed=noise.seed,
+        )
+        elapsed = perf_counter() - started
+        bridge_window = {"samples": samples.to(comfy.model_management.intermediate_device())}
+        full_sequence, pre_v_err, pre_a_err, suf_v_err, suf_a_err = stitch_flow_bridge(
+            clip_a, bridge_window, clip_b, plan, suffix_plan
+        )
+
+        ramp_str = ",".join(f"{w:.2f}" for w in plan["video_ramp"])
+        report = (
+            f"Flow bridge ({solver}): clip_a {a_frames}f + {gap}f generated + clip_b {b_frames}f = "
+            f"{total_frames}f ({total_frames / FPS:.3f}s) | window {window}f, context {context}f, "
+            f"locked {plan['locked_frames']}f | ramp {ramp_curve} [{ramp_str}] | "
+            f"lock err A(v={pre_v_err:.3g}, a={pre_a_err:.3g}) B(v={suf_v_err:.3g}, a={suf_a_err:.3g}) | "
+            f"sampling {elapsed:.3f}s"
+        )
+        logging.info("[H3 flow bridge] %s", report)
+        return (full_sequence, bridge_window, report)
