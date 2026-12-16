@@ -1,5 +1,8 @@
 import { app } from "../../scripts/app.js";
 
+const FLF_SCHEDULE = "H3ExperimentsFLFContinuationSchedule";
+const VIDEO_FLOW_SCHEDULE = "H3ExperimentsVideoFlowSchedule";
+const isVideoFlowNode = node => node?.comfyClass === VIDEO_FLOW_SCHEDULE || node?.type === VIDEO_FLOW_SCHEDULE;
 const promptName = /^(image_count\.prompt_\d+|loop_prompt)$/;
 
 function snapLength(value, fallback = 56) {
@@ -8,11 +11,13 @@ function snapLength(value, fallback = 56) {
     return Math.min(3600, 5 + 17 * Math.max(0, Math.floor((base - 5) / 17 + 0.5)));
 }
 
-function widgetNames(count) {
-    return ["width", "height", "length", "image_count",
+function widgetNames(count, videoFlow = false) {
+    const names = ["width", "height", "length", "image_count",
         ...Array.from({ length: count - 1 }, (_, i) => `image_count.prompt_${i + 1}`),
         "image_count.reanchor_junction", "shared_prompt", "shared_prompt_text", "loop_all", "loop_prompt",
         "shared_audio_prompt", "trigger_word", "custom_lengths", "custom_lengths_json"];
+    if (videoFlow) names.push("missing_audio");
+    return names;
 }
 
 function rememberPrompts(node) {
@@ -115,6 +120,8 @@ function rebuildSections(node) {
     const loop = node.widgets.find(widget => widget.name === "loop_all");
     const customLengths = node.widgets.find(widget => widget.name === "custom_lengths");
     const customLengthsJson = node.widgets.find(widget => widget.name === "custom_lengths_json");
+    const missingAudio = node.widgets.find(widget => widget.name === "missing_audio");
+    const videoFlow = isVideoFlowNode(node);
     const useLoop = loop?.value === true;
     const useShared = shared?.value === true;
     const useCustomLengths = customLengths?.value === true;
@@ -153,7 +160,7 @@ function rebuildSections(node) {
     const savedLengths = node.properties.h3_flf_lengths ??= {};
     const defaultLen = snapLength(globalLength?.value ?? 56);
     const count = Number(node.widgets.find(widget => widget.name === "image_count").value);
-    const controls = [reanchor, shared, loop, customLengths, customLengthsJson, triggerWord, sharedText, sharedAudio].filter(Boolean);
+    const controls = [reanchor, shared, loop, customLengths, customLengthsJson, missingAudio, triggerWord, sharedText, sharedAudio].filter(Boolean);
     const prompts = node.widgets.filter(widget => promptName.test(widget.name));
     node.widgets = node.widgets.filter(widget => !controls.includes(widget) && !prompts.includes(widget));
     node.widgets.push(...controls);
@@ -182,14 +189,22 @@ function rebuildSections(node) {
         const header = {
             type: "h3_flf_header", name: `h3_flf_image_${index}`, index,
             serialize: false, options: { serialize: false },
-            computeSize: width => [width, 55],
+            computeSize: width => [width, videoFlow ? 76 : 55],
             draw(ctx, _node, width, y) {
                 ctx.save();
                 ctx.strokeStyle = "#5e777f";
                 ctx.beginPath(); ctx.moveTo(12, y + 3); ctx.lineTo(width - 12, y + 3); ctx.stroke();
                 ctx.fillStyle = "#d3e7ec";
                 ctx.font = "bold 13px sans-serif";
-                ctx.fillText(index < count || useLoop ? `IMAGE ${index}  /  ${useShared ? "Shared motion to" : "Motion to"} image ${index < count ? index + 1 : 1}` : `IMAGE ${index}  /  Final endpoint`, 14, y + 21);
+                const next = index < count ? index + 1 : 1;
+                const heading = videoFlow
+                    ? (index < count || useLoop
+                        ? `CLIP ${index}  /  ${useShared ? "Shared bridge to" : "Bridge to"} clip ${next}`
+                        : `CLIP ${index}  /  Final clip`)
+                    : (index < count || useLoop
+                        ? `IMAGE ${index}  /  ${useShared ? "Shared motion to" : "Motion to"} image ${next}`
+                        : `IMAGE ${index}  /  Final endpoint`);
+                ctx.fillText(heading, 14, y + 21);
                 ctx.restore();
             },
         };
@@ -203,7 +218,7 @@ function rebuildSections(node) {
         if (prompt) node.widgets.push(prompt);
     }
     if (useCustomLengths) syncCustomLengthsJson(node);
-    node.widgets_start_y = 80;
+    node.widgets_start_y = videoFlow ? 100 : 80;
     node.setSize([Math.max(520, node.size[0]), node.computeSize()[1]]);
     node.setDirtyCanvas(true, true);
 }
@@ -211,7 +226,8 @@ function rebuildSections(node) {
 app.registerExtension({
     name: "H3Experiments.FLFChain",
     async beforeRegisterNodeDef(nodeType, nodeData) {
-        if (nodeData.name !== "H3ExperimentsFLFContinuationSchedule") return;
+        if (![FLF_SCHEDULE, VIDEO_FLOW_SCHEDULE].includes(nodeData.name)) return;
+        const videoFlow = nodeData.name === VIDEO_FLOW_SCHEDULE;
         const created = nodeType.prototype.onNodeCreated;
         nodeType.prototype.onNodeCreated = function () {
             const result = created?.apply(this, arguments);
@@ -241,7 +257,7 @@ app.registerExtension({
         const restore = nodeType.prototype.configure;
         nodeType.prototype.configure = function (info) {
             // DynamicCombo restores positional values in schema order, not visual order.
-            const names = widgetNames(Number(this.widgets.find(widget => widget.name === "image_count").value));
+            const names = widgetNames(Number(this.widgets.find(widget => widget.name === "image_count").value), videoFlow);
             this.widgets = names.map(name => this.widgets.find(widget => widget.name === name)).filter(Boolean);
             return restore.call(this, info);
         };
@@ -252,7 +268,7 @@ app.registerExtension({
                 syncCustomLengthsJson(this);
             }
             const count = Number(this.widgets.find(widget => widget.name === "image_count").value);
-            info.widgets_values = widgetNames(count)
+            info.widgets_values = widgetNames(count, videoFlow)
                 .map(name => this.widgets.find(widget => widget.name === name))
                 .filter(Boolean)
                 .map(widget => widget.value);
@@ -273,13 +289,25 @@ app.registerExtension({
             let changed = false;
             for (const header of this.widgets.filter(widget => widget.type === "h3_flf_header")) {
                 const input = this.inputs.find(slot => slot.name === `image_count.images.image_${header.index}`);
-                if (!input) continue;
-                const y = header.y + 38;
-                if (input.pos?.[0] !== 10 || input.pos?.[1] !== y) {
-                    input.pos = [10, y];
-                    changed = true;
+                if (input) {
+                    const y = header.y + 38;
+                    if (input.pos?.[0] !== 10 || input.pos?.[1] !== y) {
+                        input.pos = [10, y];
+                        changed = true;
+                    }
+                    input.label = videoFlow ? `Clip ${header.index} (video / image)` : `Image ${header.index}`;
                 }
-                input.label = `Image ${header.index}`;
+                if (videoFlow) {
+                    const audioInput = this.inputs.find(slot => slot.name === `image_count.audio_${header.index}`);
+                    if (audioInput) {
+                        const ay = header.y + 58;
+                        if (audioInput.pos?.[0] !== 10 || audioInput.pos?.[1] !== ay) {
+                            audioInput.pos = [10, ay];
+                            changed = true;
+                        }
+                        audioInput.label = `Audio ${header.index} (optional)`;
+                    }
+                }
             }
             if (changed) arrange.apply(this, arguments);
         };

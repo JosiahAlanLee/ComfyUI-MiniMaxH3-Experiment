@@ -717,6 +717,7 @@ def stitch_flow_bridge(clip_a, sampled, clip_b, plan, suffix_plan):
     fixed_a_left, edit_a_left = plan["locked_a"], plan["editable_a"]
 
     fixed_v_right, edit_v_right = suffix_plan["opening_locked_v"], suffix_plan["opening_editable_v"]
+    vt_right = fixed_v_right + edit_v_right
     fixed_a_right, edit_a_right = suffix_plan["opening_locked_a"], suffix_plan["opening_editable_a"]
     at_right = fixed_a_right + edit_a_right
 
@@ -729,9 +730,9 @@ def stitch_flow_bridge(clip_a, sampled, clip_b, plan, suffix_plan):
     if fixed_a_left and not torch.allclose(s_audio[..., :fixed_a_left], old_a_a, rtol=1e-5, atol=1e-5):
         raise RuntimeError("H3 flow bridge changed the locked clip_a audio prefix.")
 
-    old_b_v = b_video[:, :, edit_v_right:vt_c].to(s_video)
+    old_b_v = b_video[:, :, edit_v_right:vt_right].to(s_video)
     old_b_a = b_audio[..., edit_a_right:at_right].to(s_audio)
-    cur_b_v = s_video[:, :, -vt_c:][:, :, edit_v_right:]
+    cur_b_v = s_video[:, :, -vt_right:][:, :, edit_v_right:]
     cur_b_a = s_audio[..., -at_right:][..., edit_a_right:]
     suf_v_err = (cur_b_v - old_b_v).abs().max().item() if fixed_v_right else 0.0
     suf_a_err = (cur_b_a - old_b_a).abs().max().item() if fixed_a_right else 0.0

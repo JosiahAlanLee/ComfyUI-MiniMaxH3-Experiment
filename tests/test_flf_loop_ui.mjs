@@ -187,3 +187,52 @@ test("wired prompt slots serialize empty so bypassed upstream nodes never leak h
     node.inputs.find(i => i.name === "image_count.prompt_1").link = null;
     assert.equal(field(node, "image_count.prompt_1").serializeValue(), "stale hidden text");
 });
+
+test("H3ExperimentsVideoFlowSchedule lays out Clip + optional Audio sockets and serializes missing_audio", async () => {
+    const vfNames = count => [...names(count), "missing_audio"];
+    class VideoFlowChain {
+        constructor() {
+            this.type = "H3ExperimentsVideoFlowSchedule";
+            this.comfyClass = "H3ExperimentsVideoFlowSchedule";
+            this.properties = {};
+            this.size = [520, 100];
+            this.widgets = vfNames(3).map(name => widget(name, name === "image_count" ? "3" :
+                name === "length" ? 107 :
+                name === "missing_audio" ? "encode_silence" :
+                ["loop_all", "shared_prompt", "image_count.reanchor_junction", "custom_lengths"].includes(name) ? false : ""));
+            this.inputs = [
+                ...[1, 2, 3].map(i => ({name: `image_count.images.image_${i}`})),
+                ...[1, 2, 3].map(i => ({name: `image_count.audio_${i}`})),
+            ];
+            this.onNodeCreated();
+        }
+        setDirtyCanvas() {}
+        computeSize() {return this.size;}
+        setSize(size) {this.size = size;}
+        arrange() {
+            let y = this.widgets_start_y;
+            for (const w of this.widgets) {
+                w.y = y;
+                y += w.computeSize ? w.computeSize(this.size[0])[1] : 24;
+            }
+        }
+        configure(info) {
+            info.widgets_values.forEach((value, index) => this.widgets[index].value = value);
+            this.onConfigure();
+        }
+    }
+    await extension.beforeRegisterNodeDef(VideoFlowChain, {name: "H3ExperimentsVideoFlowSchedule"});
+    const node = new VideoFlowChain();
+    node.arrange();
+    assert.equal(node.widgets_start_y, 100);
+    assert.equal(node.inputs.find(i => i.name === "image_count.images.image_1").label, "Clip 1 (video / image)");
+    assert.equal(node.inputs.find(i => i.name === "image_count.audio_1").label, "Audio 1 (optional)");
+    field(node, "missing_audio").setValue("zero_latent");
+    const info = {};
+    node.onSerialize(info);
+    assert.equal(info.widgets_values.at(-1), "zero_latent");
+    const restored = new VideoFlowChain();
+    restored.configure(info);
+    await new Promise(resolve => queueMicrotask(resolve));
+    assert.equal(field(restored, "missing_audio").value, "zero_latent");
+});

@@ -47,8 +47,14 @@ def _workflow_graphs(workflow):
     return graphs
 
 
+SCHEDULE_NODE_TYPES = (
+    "H3ExperimentsFLFContinuationSchedule",
+    "H3ExperimentsVideoFlowSchedule",
+)
+
+
 def _bypassed_gemini_prompt_slots(hidden):
-    """Return FLF prompt input names wired to a bypassed/muted H3ExperimentsGeminiFLFBatch."""
+    """Return schedule prompt input names wired to a bypassed/muted H3ExperimentsGeminiFLFBatch."""
     if not hidden:
         return set()
     extra = getattr(hidden, "extra_pnginfo", None)
@@ -60,7 +66,7 @@ def _bypassed_gemini_prompt_slots(hidden):
     for graph in _workflow_graphs(workflow):
         nodes = {str(n.get("id")): n for n in (graph.get("nodes") or []) if isinstance(n, dict)}
         node = nodes.get(target_id)
-        if not node or node.get("type") != "H3ExperimentsFLFContinuationSchedule":
+        if not node or node.get("type") not in SCHEDULE_NODE_TYPES:
             continue
         link_origin = {}
         for link in graph.get("links") or []:

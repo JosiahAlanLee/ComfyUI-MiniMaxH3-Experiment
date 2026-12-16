@@ -31,6 +31,33 @@ class TestStill(io.ComfyNode):
         return io.NodeOutput(torch.tensor([number, -1])[:size].reshape(size, 1, 1, 1))
 
 
+class TestVideoBatch(io.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        return io.Schema(
+            node_id="TestVideoBatch",
+            inputs=[io.Int.Input("clip_id"), io.Int.Input("frames")],
+            outputs=[io.Image.Output()],
+        )
+
+    @classmethod
+    def execute(cls, clip_id, frames):
+        # Encode clip_id * 1000 + frame_index into every frame so we can assert exact seam frames.
+        vals = torch.tensor([clip_id * 1000 + i for i in range(frames)], dtype=torch.float32)
+        return io.NodeOutput(vals.reshape(frames, 1, 1, 1))
+
+
+class TestText(io.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        return io.Schema(node_id="TestText", inputs=[io.String.Input("text", default="")],
+                         outputs=[io.String.Output()])
+
+    @classmethod
+    def execute(cls, text):
+        return io.NodeOutput(text)
+
+
 def inputs(count=8, loop=True):
     return {
         "model": "Gemini 3.8 Flash", "model.thinking_level": "LOW",
@@ -57,7 +84,7 @@ def executor(cache=execution.CacheType.RAM_PRESSURE):
 class GeminiBatchTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.enterContext(patch.dict(nodes.NODE_CLASS_MAPPINGS, {
-            **harness.pack.NODE_CLASS_MAPPINGS, "TestStill": TestStill,
+            **harness.pack.NODE_CLASS_MAPPINGS, "TestStill": TestStill, "TestText": TestText,
             "GeminiNodeV3": gemini.GeminiNodeV3, "ImageFromBatch": ImageFromBatch,
         }))
         self.enterContext(patch.object(gemini, "build_gemini_media_parts", side_effect=AssertionError("upload")))
@@ -85,7 +112,9 @@ class GeminiBatchTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn(io.Hidden.auth_token_comfy_org, schema.hidden)
         self.assertTrue(schema.enable_expand)
         fields = {field.id: field for field in schema.inputs}
-        self.assertEqual(list(fields), ["model", "max_output_tokens", "seed", "image_count", "shared_prompt"])
+        self.assertEqual(list(fields), ["model", "max_output_tokens", "seed", "image_count", "shared_prompt", "user_guidance"])
+        self.assertTrue(fields["user_guidance"].optional)
+        self.assertEqual(fields["user_guidance"].get_io_type(), "H3_USER_GUIDANCE,STRING")
         self.assertEqual(fields["seed"].control_after_generate, "fixed")
         self.assertEqual(fields["seed"].default, 1255905778)
         self.assertEqual(fields["max_output_tokens"].default, 32768)
@@ -235,14 +264,33 @@ class GeminiBatchTests(unittest.IsolatedAsyncioTestCase):
                 await self.run_graph(graph, engine)
                 self.assertEqual(request.await_count, 20)
 
+    async def test_partner_batch_accepts_plain_string_and_guidance_node(self):
+        seen_prompts = []
+
+        async def respond(cls, prompt, images, **kwargs):
+            seen_prompts.append((tuple(t.item() for t in images), prompt))
+            return "motion"
+
+        graph = workflow(3, loop=False)
+        graph["txt"] = {"class_type": "TestText", "inputs": {"text": "Slow dolly forward, no cuts"}}
+        graph["334"]["inputs"]["user_guidance"] = ["txt", 0]
+        with patch.object(gemini, "_run_gemini_text", respond):
+            await self.run_graph(graph)
+        self.assertEqual(seen_prompts, [
+            ((1, 2), "Describe the transition.\n\nUSER INPUT:\nSlow dolly forward, no cuts"),
+            ((2, 3), "Describe the transition.\n\nUSER INPUT:\nSlow dolly forward, no cuts"),
+        ])
+
 
 class GeminiBatchAPITests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.batch_api = harness.pack.NODE_CLASS_MAPPINGS["H3ExperimentsGeminiFLFBatchAPI"]
+        self.guidance_node = harness.pack.NODE_CLASS_MAPPINGS["H3ExperimentsGeminiUserGuidance"]
         self.mod = harness.pack.conditioning.gemini_batch
         self.enterContext(patch.object(self.mod, "gemini_bws", None))
         self.enterContext(patch.dict(nodes.NODE_CLASS_MAPPINGS, {
-            **harness.pack.NODE_CLASS_MAPPINGS, "TestStill": TestStill, "ImageFromBatch": ImageFromBatch,
+            **harness.pack.NODE_CLASS_MAPPINGS, "TestStill": TestStill, "TestVideoBatch": TestVideoBatch,
+            "TestText": TestText, "ImageFromBatch": ImageFromBatch,
         }))
 
     def api_workflow(self, count=4, loop=True, model="Gemini 3.8 Flash", extra_model=None):
@@ -525,3 +573,168 @@ class GeminiBatchAPITests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.mod._parse_retry_after("15"), 15.0)
         self.assertIsNone(self.mod._parse_retry_after("0"))
         self.assertIsNone(self.mod._parse_retry_after("not-a-date"))
+
+    def test_user_guidance_schema_and_prompt_composition(self):
+        schema = self.guidance_node.define_schema()
+        schema.finalize()
+        schema.validate()
+        fields = {field.id: field for field in schema.inputs}
+        self.assertEqual(
+            list(fields),
+            ["shared_guidance", "shared_guidance_text", "image_count", "loop_all", "loop_guidance"],
+        )
+        self.assertTrue(fields["shared_guidance"].default)
+        self.assertEqual(len(fields["image_count"].options), 99)
+        self.assertEqual([f.id for f in fields["image_count"].options[2].inputs], ["guidance_1", "guidance_2", "guidance_3"])
+        self.assertEqual(schema.outputs[0].io_type, "H3_USER_GUIDANCE")
+        self.assertEqual(self.mod._compose_pair_prompt("Base prompt.", ""), "Base prompt.")
+        self.assertEqual(self.mod._compose_pair_prompt("Base prompt.", "   "), "Base prompt.")
+        self.assertEqual(
+            self.mod._compose_pair_prompt("Base prompt.\n\n", "  Slow orbit left  "),
+            "Base prompt.\n\nUSER INPUT:\nSlow orbit left",
+        )
+
+    async def test_api_batch_user_guidance_shared_individual_and_per_pair_caching(self):
+        calls = []
+
+        @asynccontextmanager
+        async def post(url, *, headers, json, allow_redirects):
+            prompt_text = json["contents"][0]["parts"][0]["text"]
+            pair = tuple(json["contents"][0]["parts"][1:])
+            calls.append((pair, prompt_text))
+            yield SimpleNamespace(status=200, json=AsyncMock(return_value={
+                "candidates": [{"content": {"parts": [{"text": f"out {pair[0]}->{pair[1]}|{len(calls)}"}]}}],
+                "usageMetadata": {"totalTokenCount": 300},
+            }))
+
+        def summaries(engine):
+            return [
+                data["output"]["h3_gemini_status"][0]
+                for event, data, *_ in (call.args for call in engine.server.send_sync.call_args_list)
+                if event == "executed" and data["display_node"] == "334"
+                and "h3_gemini_status" in (data["output"] or {})
+            ]
+
+        graph = self.api_workflow(count=4, loop=True)
+        graph["g"] = {
+            "class_type": "H3ExperimentsGeminiUserGuidance",
+            "inputs": {
+                "shared_guidance": False,
+                "shared_guidance_text": "Ignored in individual mode",
+                "image_count": "4",
+                "image_count.guidance_1": "Crane up over the spout",
+                "image_count.guidance_2": "",
+                "image_count.guidance_3": "   ",
+                "loop_all": True,
+                "loop_guidance": "Slow pull back into opening angle",
+            },
+        }
+        graph["334"]["inputs"]["user_guidance"] = ["g", 0]
+        engine = executor()
+
+        with (
+            patch.object(self.mod, "resolve_gemini_api_key", return_value="test-key"),
+            patch.object(self.mod, "_encode_image_part", side_effect=lambda t: int(t.item())),
+            patch.object(self.mod.aiohttp, "ClientSession") as session,
+        ):
+            session.return_value.__aenter__.return_value = SimpleNamespace(post=post)
+            out1 = await self.run_graph(graph, engine)
+            self.assertEqual(len(calls), 4)
+            self.assertEqual(calls, [
+                ((1, 2), "Describe the transition.\n\nUSER INPUT:\nCrane up over the spout"),
+                ((2, 3), "Describe the transition."),
+                ((3, 4), "Describe the transition."),
+                ((4, 1), "Describe the transition.\n\nUSER INPUT:\nSlow pull back into opening angle"),
+            ])
+            self.assertEqual(summaries(engine), [{"cached": 0, "generated": 4, "tokens": 1200, "billing": "api_key"}])
+
+            # Edit only pair 2 -> pairs 1, 3, 4 hit cache and only pair 2 calls Gemini.
+            graph["g"]["inputs"]["image_count.guidance_2"] = "Hands lift the mesh bag smoothly"
+            out2 = await self.run_graph(graph, engine)
+            self.assertEqual(len(calls), 5)
+            self.assertEqual(calls[-1], ((2, 3), "Describe the transition.\n\nUSER INPUT:\nHands lift the mesh bag smoothly"))
+            self.assertEqual(out2[0], out1[0])
+            self.assertNotEqual(out2[1], out1[1])
+            self.assertEqual(out2[2], out1[2])
+            self.assertEqual(out2[3], out1[3])
+            self.assertEqual(summaries(engine), [{"cached": 3, "generated": 1, "tokens": 300, "billing": "api_key"}])
+
+            # Edit only loop guidance -> only pair 4->1 regenerates.
+            graph["g"]["inputs"]["loop_guidance"] = "Orbit clockwise back to start"
+            out3 = await self.run_graph(graph, engine)
+            self.assertEqual(len(calls), 6)
+            self.assertEqual(calls[-1], ((4, 1), "Describe the transition.\n\nUSER INPUT:\nOrbit clockwise back to start"))
+            self.assertEqual(out3[:3], out2[:3])
+            self.assertNotEqual(out3[3], out2[3])
+            self.assertEqual(summaries(engine), [{"cached": 3, "generated": 1, "tokens": 300, "billing": "api_key"}])
+
+            # Switch to shared mode with non-empty text -> applies to every pair.
+            graph["g"]["inputs"]["shared_guidance"] = True
+            graph["g"]["inputs"]["shared_guidance_text"] = "Single continuous camera take"
+            await self.run_graph(graph, engine)
+            self.assertEqual(len(calls), 10)
+            self.assertEqual(
+                [p for _, p in calls[-4:]],
+                ["Describe the transition.\n\nUSER INPUT:\nSingle continuous camera take"] * 4,
+            )
+
+            # Plain STRING pipe connected directly into user_guidance works too.
+            graph["plain"] = {"class_type": "TestText", "inputs": {"text": "Direct string pipe"}}
+            graph["334"]["inputs"]["user_guidance"] = ["plain", 0]
+            await self.run_graph(graph, engine)
+            self.assertEqual(len(calls), 14)
+            self.assertEqual(
+                [p for _, p in calls[-4:]],
+                ["Describe the transition.\n\nUSER INPUT:\nDirect string pipe"] * 4,
+            )
+
+    async def test_video_clips_use_last_h3_snapped_frame_and_first_frame_with_video_flow_schedule(self):
+        seen_pairs = []
+
+        @asynccontextmanager
+        async def post(url, *, headers, json, allow_redirects):
+            pair = tuple(json["contents"][0]["parts"][1:])
+            seen_pairs.append(pair)
+            yield SimpleNamespace(status=200, json=AsyncMock(return_value={
+                "candidates": [{"content": {"parts": [{"text": f"bridge {pair[0]}->{pair[1]}"}]}}],
+                "usageMetadata": {"totalTokenCount": 250},
+            }))
+
+        # 3 clips: 58f (snaps to 56 -> last=55), 1f still (0), 53f (snaps to 39 -> last=38) with loop_all=True.
+        graph = {
+            "334": {
+                "class_type": "H3ExperimentsGeminiFLFBatchAPI",
+                "inputs": {
+                    "model": "Gemini 3.8 Flash",
+                    "model.thinking_level": "LOW",
+                    "seed": 1255905778,
+                    "max_output_tokens": 32768,
+                    "shared_prompt": "Describe the transition.",
+                    "image_count": "3",
+                    "image_count.loop_all": True,
+                    "image_count.images.image_1": ["v1", 0],
+                    "image_count.images.image_2": ["v2", 0],
+                    "image_count.images.image_3": ["v3", 0],
+                },
+            },
+            "v1": {"class_type": "TestVideoBatch", "inputs": {"clip_id": 1, "frames": 58}},
+            "v2": {"class_type": "TestVideoBatch", "inputs": {"clip_id": 2, "frames": 1}},
+            "v3": {"class_type": "TestVideoBatch", "inputs": {"clip_id": 3, "frames": 53}},
+        }
+        with (
+            patch.object(self.mod, "resolve_gemini_api_key", return_value="test-key"),
+            patch.object(self.mod, "_encode_image_part", side_effect=lambda t: int(round(t.item()))),
+            patch.object(self.mod.aiohttp, "ClientSession") as session,
+        ):
+            session.return_value.__aenter__.return_value = SimpleNamespace(post=post)
+            out = await self.run_graph(graph)
+        # Pair 1: Clip 1 f55 -> Still 2 f0; Pair 2: Still 2 f0 -> Clip 3 f0; Loop: Clip 3 f38 -> Clip 1 f0.
+        self.assertEqual(seen_pairs, [(1055, 2000), (2000, 3000), (3038, 1000)])
+        self.assertEqual(out[:3], ["bridge 1055->2000", "bridge 2000->3000", "bridge 3038->1000"])
+
+        # _check_schedule also catches mismatches against H3ExperimentsVideoFlowSchedule.
+        graph["sched"] = {
+            "class_type": "H3ExperimentsVideoFlowSchedule",
+            "inputs": {"image_count.prompt_1": ["334", 0], "image_count": "3", "loop_all": False},
+        }
+        await self.run_graph(graph, error="loop settings")

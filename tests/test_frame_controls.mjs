@@ -292,3 +292,20 @@ test("flow bridge sampler snaps window_frames, context_frames, and locked_frames
     locked.incrementValue({});
     assert.equal(locked.value, 9);
 });
+
+test("video flow sampler snaps context_frames and locked_frames through valid H3 boundaries", async () => {
+    const widget = (name, value, min = 0) => ({name, value, options: {min, max: 9999}, onClick(){},
+        setValue(value){ this.value = value; this.callback(value); }});
+    const node = {widgets: [widget("context_frames", 22, 5), widget("locked_frames", 5, 0)],
+        pos: [0, 0], size: [300, 100], inputs: [], setDirtyCanvas(){}};
+    function VideoFlowSampler(){}
+    await globalThis.h3Extensions[0].beforeRegisterNodeDef(VideoFlowSampler, {name: "H3ExperimentsVideoFlowSampler"});
+    VideoFlowSampler.prototype.onNodeCreated.call(node);
+    const [context, locked] = node.widgets;
+    context.incrementValue({});
+    assert.equal(context.value, 39);
+    locked.setValue(25);
+    assert.equal(locked.value, 26);
+    context.decrementValue({});
+    assert.deepEqual([context.value, locked.value], [22, 22]);
+});

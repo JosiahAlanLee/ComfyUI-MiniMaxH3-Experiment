@@ -59,7 +59,7 @@ function steppedBoundaries(node, widget, values, changed) {
 app.registerExtension({
     name: "H3Experiments.FrameControls",
     async beforeRegisterNodeDef(nodeType, nodeData) {
-        if (!["H3ExperimentsContinuationSampler", "H3ExperimentsFlowContinuationSampler", "H3ExperimentsFlowBridgeSampler", "H3ExperimentsFLFMotionContinuity",
+        if (!["H3ExperimentsContinuationSampler", "H3ExperimentsFlowContinuationSampler", "H3ExperimentsFlowBridgeSampler", "H3ExperimentsVideoFlowSampler", "H3ExperimentsFLFMotionContinuity",
             "H3ExperimentsPrepareBridge", "H3ExperimentsPrepareAVSeamRefinement",
             "H3ExperimentsFLFSeamChainSampler", "H3ExperimentsLatentBridgeChainSampler", "H3ExperimentsSegmentChainSampler"].includes(nodeData.name)) return;
         if (nodeData.name === "H3ExperimentsContinuationSampler") {
@@ -132,7 +132,7 @@ app.registerExtension({
                     steppedWidget(this, inset, snap, (value, direction) => snap(
                         (direction > 0 ? Math.floor(value / 17) + 1 : Math.ceil(value / 17) - 1) * 17));
                 }
-            } else if (["H3ExperimentsFlowContinuationSampler", "H3ExperimentsFlowBridgeSampler"].includes(nodeData.name)) {
+            } else if (["H3ExperimentsFlowContinuationSampler", "H3ExperimentsFlowBridgeSampler", "H3ExperimentsVideoFlowSampler"].includes(nodeData.name)) {
                 const windowWidget = this.widgets.find(w => w.name === "window_frames");
                 const context = this.widgets.find(w => w.name === "context_frames");
                 const locked = this.widgets.find(w => w.name === "locked_frames");

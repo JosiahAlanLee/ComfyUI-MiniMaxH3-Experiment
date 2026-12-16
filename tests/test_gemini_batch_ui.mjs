@@ -167,18 +167,33 @@ class MockNode {
     }
 }
 
-function makeSchedule(graph, id, count = 4, loop = true) {
-    const node = new MockNode(id, "H3ExperimentsFLFContinuationSchedule");
+function makeSchedule(graph, id, count = 4, loop = true, type = "H3ExperimentsFLFContinuationSchedule") {
+    const node = new MockNode(id, type);
     const countWidget = makeWidget("image_count", String(count));
     const loopWidget = makeWidget("loop_all", loop);
     const sharedWidget = makeWidget("shared_prompt", false);
     node.widgets.push(countWidget, loopWidget, sharedWidget);
     const rebuildSlots = n => {
+        const oldLinks = new Map(node.inputs.map(i => [i.name, i.link]));
         const keep = node.inputs.filter(i => !i.name.startsWith("image_count."));
         node.inputs = [...keep];
-        for (let i = 1; i <= n; i++) node.addInput(`image_count.images.image_${i}`, "IMAGE");
-        for (let i = 1; i < n; i++) node.addInput(`image_count.prompt_${i}`, "STRING");
+        for (let i = 1; i <= n; i++) {
+            const name = `image_count.images.image_${i}`;
+            node.addInput(name, "IMAGE", { link: oldLinks.get(name) ?? null });
+        }
+        for (let i = 1; i < n; i++) {
+            const name = `image_count.prompt_${i}`;
+            node.addInput(name, "STRING", { link: oldLinks.get(name) ?? null });
+        }
         if (!node.inputs.some(i => i.name === "loop_prompt")) node.addInput("loop_prompt", "STRING");
+        if (node.graph) {
+            node.inputs.forEach((inp, idx) => {
+                if (inp.link != null) {
+                    const link = node.graph.links.get(inp.link);
+                    if (link) link.target_slot = idx;
+                }
+            });
+        }
     };
     rebuildSlots(count);
     countWidget.callback = next => rebuildSlots(Number(next));
@@ -190,16 +205,91 @@ function makeSchedule(graph, id, count = 4, loop = true) {
     return node;
 }
 
-function makeBatch(graph, id, count = 4, loop = true) {
-    const node = new MockNode(id, "H3ExperimentsGeminiFLFBatch");
-    const countWidget = makeWidget("image_count", String(count));
+function makeBatch(graph, id, count = 4, loop = true, type = "H3ExperimentsGeminiFLFBatch") {
+    const node = new MockNode(id, type);
     const loopWidget = makeWidget("image_count.loop_all", loop);
     const sharedWidget = makeWidget("shared_prompt", "");
+    let countVal = String(count);
+    const syncImages = nextCount => {
+        const n = Number(nextCount);
+        const oldLinks = new Map(node.inputs.map(i => [i.name, i.link]));
+        const keep = node.inputs.filter(i => !i.name.startsWith("image_count.images.image_"));
+        node.inputs = [
+            ...Array.from({ length: n }, (_, i) => {
+                const name = `image_count.images.image_${i + 1}`;
+                return { name, type: "IMAGE", link: oldLinks.get(name) ?? null };
+            }),
+            ...keep,
+        ];
+        if (node.graph) {
+            node.inputs.forEach((inp, idx) => {
+                if (inp.link != null) {
+                    const link = node.graph.links.get(inp.link);
+                    if (link) link.target_slot = idx;
+                }
+            });
+        }
+    };
+    const countWidget = {
+        name: "image_count",
+        hidden: false,
+        get value() { return countVal; },
+        set value(next) {
+            countVal = String(next);
+            syncImages(countVal);
+        },
+        callback() {},
+        setValue(next) {
+            this.value = next;
+            this.callback?.(this.value);
+        },
+    };
     node.widgets.push(countWidget, loopWidget, sharedWidget);
-    for (let i = 1; i <= count; i++) node.addInput(`image_count.images.image_${i}`, "IMAGE");
+    syncImages(count);
     node.addInput("shared_prompt", "STRING");
+    node.addInput("user_guidance", "H3_USER_GUIDANCE,STRING");
     for (let i = 1; i <= count; i++) node.addOutput(`prompt_${i}`, "STRING");
     graph.add(node);
+    extension.nodeCreated(node);
+    return node;
+}
+
+function makeGuidance(graph, id, count = 2, loop = false, shared = true) {
+    const node = new MockNode(id, "H3ExperimentsGeminiUserGuidance");
+    const sharedWidget = makeWidget("shared_guidance", shared);
+    const sharedText = makeWidget("shared_guidance_text", "");
+    const loopWidget = makeWidget("loop_all", loop);
+    const loopText = makeWidget("loop_guidance", "");
+    let countVal = String(count);
+    const syncPairs = nextCount => {
+        const n = Number(nextCount);
+        const idx = node.widgets.indexOf(countWidget);
+        node.widgets = node.widgets.filter(w => !/^image_count\.guidance_\d+$/.test(w.name));
+        const pairWidgets = Array.from({ length: Math.max(0, n - 1) }, (_, i) =>
+            makeWidget(`image_count.guidance_${i + 1}`, "")
+        );
+        const insertAt = idx >= 0 ? node.widgets.indexOf(countWidget) + 1 : node.widgets.length;
+        node.widgets.splice(insertAt, 0, ...pairWidgets);
+    };
+    const countWidget = {
+        name: "image_count",
+        hidden: false,
+        get value() { return countVal; },
+        set value(next) {
+            countVal = String(next);
+            syncPairs(countVal);
+        },
+        callback() {},
+        setValue(next) {
+            this.value = next;
+            this.callback?.(this.value);
+        },
+    };
+    node.widgets.push(sharedWidget, sharedText, countWidget);
+    syncPairs(count);
+    node.widgets.push(loopWidget, loopText);
+    node.addOutput("user_guidance", "H3_USER_GUIDANCE");
+    if (graph) graph.add(node);
     extension.nodeCreated(node);
     return node;
 }
@@ -542,4 +632,175 @@ test("dropping FLF cycles onto API batch replaces a bypassed Partner batch and c
     ]);
     assert.equal(gold.properties.h3_flf_paused, undefined);
     assert.equal(gold.inputs.find(i => i.name === "cycles").label, "Drop FLF cycles here");
+});
+
+test("H3ExperimentsGeminiUserGuidance toggles shared/individual boxes and auto-syncs through Gemini Batch", async () => {
+    // Creation before graph.add works cleanly in standalone shared mode.
+    const standalone = makeGuidance(null, 700, 2, false, true);
+    assert.equal(standalone.widgets.find(w => w.name === "shared_guidance_text").hidden, false);
+    assert.equal(standalone.widgets.find(w => w.name === "image_count.guidance_1").hidden, true);
+    assert.equal(standalone.widgets.find(w => w.name === "loop_guidance").hidden, true);
+    assert.equal(standalone.widgets.find(w => w.name === "image_count").hidden, false);
+    assert.equal(standalone.widgets.find(w => w.name === "loop_all").hidden, false);
+
+    // Connect to an FLF-synced Gemini API batch and verify automatic count + loop sync.
+    const graph = new MockGraph();
+    app.graph = graph;
+    const schedule = makeSchedule(graph, 710, 4, true);
+    const batch = makeBatch(graph, 720, 2, false, "H3ExperimentsGeminiFLFBatchAPI");
+    const guidance = makeGuidance(graph, 730, 2, false, true);
+
+    batch.onConnectInput(batch.findInputSlot("cycles"), "INT", schedule.outputs[2], schedule, 2);
+    await flush();
+    guidance.connect(0, batch, "user_guidance");
+    await flush();
+
+    assert.equal(guidance.widgets.find(w => w.name === "image_count").value, "4");
+    assert.equal(guidance.widgets.find(w => w.name === "loop_all").value, true);
+    assert.equal(guidance.widgets.find(w => w.name === "image_count").hidden, true);
+    assert.equal(guidance.widgets.find(w => w.name === "loop_all").hidden, true);
+    assert.equal(guidance.widgets.find(w => w.name === "shared_guidance_text").hidden, false);
+    assert.equal(guidance.widgets.find(w => w.name === "image_count.guidance_1").hidden, true);
+
+    // Switch to individual mode -> shows 3 pair boxes + loop box, hides shared box.
+    guidance.widgets.find(w => w.name === "shared_guidance").setValue(false);
+    assert.equal(guidance.widgets.find(w => w.name === "shared_guidance_text").hidden, true);
+    assert.equal(guidance.widgets.find(w => w.name === "image_count.guidance_1").hidden, false);
+    assert.equal(guidance.widgets.find(w => w.name === "image_count.guidance_2").hidden, false);
+    assert.equal(guidance.widgets.find(w => w.name === "image_count.guidance_3").hidden, false);
+    assert.equal(guidance.widgets.find(w => w.name === "loop_guidance").hidden, false);
+
+    // Type values and verify they survive schedule count/loop changes and shared/individual toggles.
+    guidance.widgets.find(w => w.name === "image_count.guidance_1").setValue("Crane up");
+    guidance.widgets.find(w => w.name === "loop_guidance").setValue("Pull back home");
+
+    schedule.widgets.find(w => w.name === "image_count").setValue("5");
+    schedule.widgets.find(w => w.name === "loop_all").setValue(false);
+    await flush();
+
+    assert.equal(guidance.widgets.find(w => w.name === "image_count").value, "5");
+    assert.equal(guidance.widgets.find(w => w.name === "image_count.guidance_1").value, "Crane up");
+    assert.equal(guidance.widgets.find(w => w.name === "image_count.guidance_4").hidden, false);
+    assert.equal(guidance.widgets.find(w => w.name === "loop_guidance").hidden, true);
+
+    // Re-enabling loop restores saved loop_guidance text.
+    schedule.widgets.find(w => w.name === "loop_all").setValue(true);
+    await flush();
+    assert.equal(guidance.widgets.find(w => w.name === "loop_guidance").hidden, false);
+    assert.equal(guidance.widgets.find(w => w.name === "loop_guidance").value, "Pull back home");
+
+    // Disconnecting restores standalone controls while keeping typed guidance intact.
+    batch.disconnectInput("user_guidance");
+    await flush();
+    assert.equal(guidance.widgets.find(w => w.name === "image_count").hidden, false);
+    assert.equal(guidance.widgets.find(w => w.name === "loop_all").hidden, false);
+    assert.equal(guidance.widgets.find(w => w.name === "image_count.guidance_1").value, "Crane up");
+
+    // Batch arrange positions user_guidance cleanly below cycles without overlap.
+    batch.arrange();
+    assert.deepEqual(batch.inputs.find(i => i.name === "cycles").pos, [10, 14]);
+    assert.deepEqual(batch.inputs.find(i => i.name === "user_guidance").pos, [10, 34]);
+    assert.equal(batch.widgets_start_y, 48);
+});
+
+test("H3ExperimentsGeminiUserGuidance serializes and restores canonical widget order", async () => {
+    class GuidanceProto extends MockNode {}
+    await extension.beforeRegisterNodeDef(GuidanceProto, { name: "H3ExperimentsGeminiUserGuidance" });
+
+    const node = new GuidanceProto(800, "H3ExperimentsGeminiUserGuidance");
+    const sharedWidget = makeWidget("shared_guidance", false);
+    const sharedText = makeWidget("shared_guidance_text", "shared text");
+    const loopWidget = makeWidget("loop_all", true);
+    const loopText = makeWidget("loop_guidance", "loop text");
+    let countVal = "3";
+    const syncPairs = nextCount => {
+        const n = Number(nextCount);
+        const idx = node.widgets.indexOf(countWidget);
+        node.widgets = node.widgets.filter(w => !/^image_count\.guidance_\d+$/.test(w.name));
+        const pairWidgets = Array.from({ length: Math.max(0, n - 1) }, (_, i) =>
+            makeWidget(`image_count.guidance_${i + 1}`, "")
+        );
+        const insertAt = idx >= 0 ? node.widgets.indexOf(countWidget) + 1 : node.widgets.length;
+        node.widgets.splice(insertAt, 0, ...pairWidgets);
+    };
+    const countWidget = {
+        name: "image_count",
+        hidden: false,
+        get value() { return countVal; },
+        set value(next) {
+            countVal = String(next);
+            syncPairs(countVal);
+        },
+        callback() {},
+    };
+    node.widgets.push(sharedWidget, sharedText, countWidget);
+    syncPairs(3);
+    node.widgets.find(w => w.name === "image_count.guidance_1").value = "pair 1";
+    node.widgets.find(w => w.name === "image_count.guidance_2").value = "pair 2";
+    node.widgets.push(loopWidget, loopText);
+    node.addOutput("user_guidance", "H3_USER_GUIDANCE");
+    extension.nodeCreated(node);
+
+    const saved = {};
+    node.onSerialize(saved);
+    assert.deepEqual(saved.widgets_values, [
+        false,
+        "shared text",
+        "3",
+        "pair 1",
+        "pair 2",
+        true,
+        "loop text",
+    ]);
+
+    // Configure restores schema order before applying saved values.
+    node.configure({ properties: {} });
+    assert.deepEqual(
+        node.widgets.map(w => w.name),
+        ["shared_guidance", "shared_guidance_text", "image_count", "image_count.guidance_1", "image_count.guidance_2", "loop_all", "loop_guidance"],
+    );
+});
+
+test("H3ExperimentsVideoFlowSchedule auto-syncs clips, prompts, and user guidance through Gemini API batch", async () => {
+    const graph = new MockGraph();
+    app.graph = graph;
+    const schedule = makeSchedule(graph, 910, 3, false, "H3ExperimentsVideoFlowSchedule");
+    const batch = makeBatch(graph, 920, 2, false, "H3ExperimentsGeminiFLFBatchAPI");
+    const guidance = makeGuidance(graph, 930, 2, false, false);
+    const clips = [1, 2, 3].map(i => makeImage(graph, 950 + i));
+    clips.forEach((clip, i) => clip.connect(0, schedule, `image_count.images.image_${i + 1}`));
+
+    guidance.connect(0, batch, "user_guidance");
+    batch.onConnectInput(batch.findInputSlot("cycles"), "INT", schedule.outputs[2], schedule, 2);
+    await flush();
+
+    assert.equal(batch.inputs.find(i => i.name === "cycles").label, "VideoFlow #910 · 3 clips · 2 pairs");
+    assert.deepEqual(imageLinks(batch), [
+        ["image_count.images.image_1", 951],
+        ["image_count.images.image_2", 952],
+        ["image_count.images.image_3", 953],
+    ]);
+    assert.deepEqual(promptLinks(schedule), [
+        ["image_count.prompt_1", 920],
+        ["image_count.prompt_2", 920],
+        ["loop_prompt", null],
+    ]);
+    assert.equal(guidance.widgets.find(w => w.name === "image_count").value, "3");
+    assert.equal(guidance.widgets.find(w => w.name === "loop_all").value, false);
+
+    // Turning on loop_all cascades from VideoFlowSchedule -> Gemini Batch -> User Guidance.
+    schedule.widgets.find(w => w.name === "loop_all").setValue(true);
+    await flush();
+    assert.equal(batch.inputs.find(i => i.name === "cycles").label, "VideoFlow #910 · 3 clips · 3 pairs · loop");
+    assert.equal(schedule.getInputLink(schedule.findInputSlot("loop_prompt"))?.origin_id, 920);
+    assert.equal(guidance.widgets.find(w => w.name === "loop_all").value, true);
+    assert.equal(guidance.widgets.find(w => w.name === "loop_guidance").hidden, false);
+
+    // Bypassing Gemini batch disconnects video flow prompts and unbypassing reconnects them.
+    batch.mode = 4;
+    await flush();
+    assert.equal(schedule.getInputLink(schedule.findInputSlot("image_count.prompt_1")), null);
+    batch.mode = 0;
+    await flush();
+    assert.equal(schedule.getInputLink(schedule.findInputSlot("image_count.prompt_1"))?.origin_id, 920);
 });

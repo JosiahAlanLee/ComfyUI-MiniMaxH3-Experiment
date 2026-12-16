@@ -24,7 +24,7 @@ from comfy_api.latest import io
 from comfy_execution.graph_utils import GraphBuilder
 from comfy_execution.utils import get_executing_context
 
-from .flf_chain import flf_image_inputs
+from .flf_chain import SCHEDULE_NODE_TYPES, flf_image_inputs
 
 try:
     import tools.gemini_bws as gemini_bws
@@ -53,6 +53,51 @@ GEMINI_DIRECT_MODELS = {
     "Gemini 3.1 Flash-Lite": ("gemini-3.1-flash-lite-preview", ["LOW", "HIGH"]),
 }
 PairResult = io.Custom("H3_GEMINI_FLF_PAIR")
+UserGuidance = io.Custom("H3_USER_GUIDANCE")
+
+
+@dataclass(frozen=True)
+class _UserGuidance:
+    shared: bool
+    shared_text: str = ""
+    pair_texts: tuple[str, ...] = ()
+    loop_text: str = ""
+
+
+def _guidance_for_pair(user_guidance, index, is_loop):
+    if user_guidance is None:
+        return ""
+    if isinstance(user_guidance, str):
+        return user_guidance.strip()
+    if isinstance(user_guidance, _UserGuidance):
+        if user_guidance.shared:
+            return user_guidance.shared_text.strip()
+        if is_loop:
+            return user_guidance.loop_text.strip()
+        if 0 <= index < len(user_guidance.pair_texts):
+            return user_guidance.pair_texts[index].strip()
+        return ""
+    raise TypeError(f"Unsupported user_guidance value: {type(user_guidance).__name__}")
+
+
+def _compose_pair_prompt(shared_prompt, guidance):
+    guidance_text = guidance.strip() if guidance else ""
+    if not guidance_text:
+        return shared_prompt
+    return f"{shared_prompt.rstrip()}\n\nUSER INPUT:\n{guidance_text}"
+
+
+def _user_guidance_input():
+    return io.MultiType.Input(
+        "user_guidance",
+        types=[UserGuidance, io.String],
+        optional=True,
+        display_name="user guidance",
+        tooltip=(
+            "Optional user guidance pipe from H3 Gemini User Guidance (shared or per-transition) "
+            "or a plain STRING. Appended as USER INPUT to each pair's Gemini prompt."
+        ),
+    )
 
 
 @dataclass(frozen=True)
@@ -273,20 +318,66 @@ async def _call_gemini_api_direct(model_id, prompt, images, thinking_level, max_
     return _extract_direct_response(data)
 
 
+def _extract_pair_image_links(graph, inputs, image_count, count):
+    outgoing = []
+    incoming = []
+    for index in range(1, count + 1):
+        image = image_count["images"].get(f"image_{index}")
+        if image is None or not len(image):
+            raise ValueError(f"Connect image {index} before running Gemini.")
+        link = inputs[f"image_count.images.image_{index}"]
+        length = len(image)
+        if length >= 5:
+            # Multi-frame video clip (>= 5f): bridge starts from the last H3-encoded frame and ends at frame 0.
+            snapped = 5 + ((length - 5) // 17) * 17
+            outgoing.append(
+                graph.node(
+                    "ImageFromBatch",
+                    id=f"clip_last_{index}",
+                    image=link,
+                    batch_index=snapped - 1,
+                    length=1,
+                ).out(0)
+            )
+            incoming.append(
+                graph.node(
+                    "ImageFromBatch",
+                    id=f"clip_first_{index}",
+                    image=link,
+                    batch_index=0,
+                    length=1,
+                ).out(0)
+            )
+        elif length > 1:
+            still = graph.node(
+                "ImageFromBatch",
+                id=f"still_{index}",
+                image=link,
+                batch_index=0,
+                length=1,
+            ).out(0)
+            outgoing.append(still)
+            incoming.append(still)
+        else:
+            outgoing.append(link)
+            incoming.append(link)
+    return outgoing, incoming
+
+
 def _check_schedule(hidden, count, loop_all):
     # Never bill an outdated graph if a frontend did not sync the two nodes.
     if not hidden or not hidden.prompt:
         return
     for node in hidden.prompt.values():
-        if node["class_type"] != "H3ExperimentsFLFContinuationSchedule":
+        if node["class_type"] not in SCHEDULE_NODE_TYPES:
             continue
         inputs = node["inputs"]
         if inputs.get("image_count.prompt_1") != [hidden.unique_id, 0]:
             continue
         if inputs.get("shared_prompt") is True:
-            raise ValueError("Turn off shared prompt on the FLF schedule to use Gemini transition prompts.")
+            raise ValueError("Turn off shared prompt on the schedule to use Gemini transition prompts.")
         if str(inputs["image_count"]) != str(count) or inputs.get("loop_all", False) != loop_all:
-            raise ValueError("Gemini and FLF counts or loop settings differ. Drop FLF cycles on Gemini again.")
+            raise ValueError("Gemini and schedule counts or loop settings differ. Drop cycles on Gemini again.")
 
 
 class H3GeminiFLFBatch(io.ComfyNode):
@@ -325,6 +416,7 @@ class H3GeminiFLFBatch(io.ComfyNode):
                 ]),
                 io.String.Input("shared_prompt", default="", multiline=True, display_name="shared prompt",
                                 tooltip="One instruction for all image pairs. Connect PromptHelper or type it here."),
+                _user_guidance_input(),
             ],
             # Comfy needs stable output indices for API validation. The browser shows only active pairs.
             outputs=_prompt_outputs(),
@@ -335,7 +427,7 @@ class H3GeminiFLFBatch(io.ComfyNode):
         )
 
     @classmethod
-    def execute(cls, model, max_output_tokens, seed, image_count, shared_prompt):
+    def execute(cls, model, max_output_tokens, seed, image_count, shared_prompt, user_guidance=None):
         count = int(image_count["image_count"])
         loop_all = image_count["loop_all"]
         _check_schedule(cls.hidden, count, loop_all)
@@ -345,17 +437,7 @@ class H3GeminiFLFBatch(io.ComfyNode):
         # Passing resolved tensors here would make ComfyUI's cache keys unstable.
         graph = GraphBuilder()
         inputs = cls.hidden.dynprompt.get_node(cls.hidden.unique_id)["inputs"]
-        images = []
-        for index in range(1, count + 1):
-            image = image_count["images"].get(f"image_{index}")
-            if image is None or not len(image):
-                raise ValueError(f"Connect image {index} before running Gemini.")
-            link = inputs[f"image_count.images.image_{index}"]
-            if len(image) > 1:
-                # FLF uses just the first frame of a batched IMAGE input.
-                link = graph.node("ImageFromBatch", id=f"still_{index}",
-                                  image=link, batch_index=0, length=1).out(0)
-            images.append(link)
+        outgoing_images, incoming_images = _extract_pair_image_links(graph, inputs, image_count, count)
 
         cycles = count if loop_all else count - 1
         # Only the summary is run-specific. Keep the run ID out of every pair's cache key.
@@ -363,11 +445,15 @@ class H3GeminiFLFBatch(io.ComfyNode):
                              run_id=get_executing_context().prompt_id)
         for index in range(cycles):
             following = (index + 1) % count
+            pair_prompt = _compose_pair_prompt(
+                shared_prompt,
+                _guidance_for_pair(user_guidance, index, is_loop=(following == 0)),
+            )
             pair = graph.node("H3ExperimentsGeminiFLFPair", id=f"pair_{index + 1}_{following + 1}", **{
                 "model": model["model"],
-                "model.prompt": shared_prompt,
-                "model.images.image_1": images[index],
-                "model.images.image_2": images[following],
+                "model.prompt": pair_prompt,
+                "model.images.image_1": outgoing_images[index],
+                "model.images.image_2": incoming_images[following],
                 "model.thinking_level": model["thinking_level"],
                 "model.max_output_tokens": max_output_tokens,
                 "model.seed": seed,
@@ -470,6 +556,7 @@ class H3GeminiFLFBatchAPI(io.ComfyNode):
                 ]),
                 io.String.Input("shared_prompt", default="", multiline=True, display_name="shared prompt",
                                 tooltip="One instruction for all image pairs. Connect Prompt Selector or type it here."),
+                _user_guidance_input(),
             ],
             outputs=_prompt_outputs(),
             hidden=[io.Hidden.unique_id, io.Hidden.prompt, io.Hidden.dynprompt],
@@ -478,7 +565,7 @@ class H3GeminiFLFBatchAPI(io.ComfyNode):
         )
 
     @classmethod
-    def execute(cls, model, max_output_tokens, seed, image_count, shared_prompt):
+    def execute(cls, model, max_output_tokens, seed, image_count, shared_prompt, user_guidance=None):
         count = int(image_count["image_count"])
         loop_all = image_count["loop_all"]
         _check_schedule(cls.hidden, count, loop_all)
@@ -494,27 +581,22 @@ class H3GeminiFLFBatchAPI(io.ComfyNode):
 
         graph = GraphBuilder()
         inputs = cls.hidden.dynprompt.get_node(cls.hidden.unique_id)["inputs"]
-        images = []
-        for index in range(1, count + 1):
-            image = image_count["images"].get(f"image_{index}")
-            if image is None or not len(image):
-                raise ValueError(f"Connect image {index} before running Gemini.")
-            link = inputs[f"image_count.images.image_{index}"]
-            if len(image) > 1:
-                link = graph.node("ImageFromBatch", id=f"still_{index}",
-                                  image=link, batch_index=0, length=1).out(0)
-            images.append(link)
+        outgoing_images, incoming_images = _extract_pair_image_links(graph, inputs, image_count, count)
 
         cycles = count if loop_all else count - 1
         results = graph.node("H3ExperimentsGeminiFLFResults", id="results", image_count=count,
                              run_id=get_executing_context().prompt_id)
         for index in range(cycles):
             following = (index + 1) % count
+            pair_prompt = _compose_pair_prompt(
+                shared_prompt,
+                _guidance_for_pair(user_guidance, index, is_loop=(following == 0)),
+            )
             pair = graph.node("H3ExperimentsGeminiFLFPairAPI", id=f"pair_{index + 1}_{following + 1}", **{
                 "model_id": model_id,
-                "prompt": shared_prompt,
-                "image_1": images[index],
-                "image_2": images[following],
+                "prompt": pair_prompt,
+                "image_1": outgoing_images[index],
+                "image_2": incoming_images[following],
                 "thinking_level": model["thinking_level"],
                 "max_output_tokens": max_output_tokens,
                 "seed": seed,
@@ -614,3 +696,95 @@ class H3GeminiFLFResults(io.ComfyNode):
             }
         return io.NodeOutput(*(pair.text for pair in pairs), *([""] * (MAX_IMAGES - len(pairs))),
                              ui={"h3_gemini_status": [status]})
+
+
+class H3GeminiUserGuidance(io.ComfyNode):
+    """Shared or per-transition user guidance pipe for H3 Google Gemini FLF Batch nodes."""
+
+    @classmethod
+    def define_schema(cls):
+        options = [
+            io.DynamicCombo.Option(str(n), [
+                io.String.Input(
+                    f"guidance_{i}",
+                    default="",
+                    multiline=True,
+                    dynamic_prompts=True,
+                    display_name=f"Image {i} to {i + 1}",
+                    tooltip=f"Optional user guidance for image {i} to image {i + 1}. Leave blank for Gemini to infer.",
+                )
+                for i in range(1, n)
+            ])
+            for n in range(2, MAX_IMAGES + 1)
+        ]
+        return io.Schema(
+            node_id="H3ExperimentsGeminiUserGuidance",
+            display_name="H3 Gemini User Guidance",
+            category="MiniMax H3 Experiments/continuation",
+            search_aliases=[
+                "user guidance",
+                "gemini user guidance",
+                "h3 user guidance",
+                "gemini guidance",
+                "user input",
+            ],
+            description=(
+                "Single-pipe user guidance node for H3 Google Gemini FLF Batch (API Key or Partner). "
+                "Use shared user guidance for one shared box, or turn it off for an individual box per "
+                "image pair (auto-synced with the connected Gemini batch node)."
+            ),
+            inputs=[
+                io.Boolean.Input(
+                    "shared_guidance",
+                    default=True,
+                    display_name="shared user guidance",
+                    tooltip="On shows one shared guidance box for all image pairs. Off shows a separate box for each transition.",
+                ),
+                io.String.Input(
+                    "shared_guidance_text",
+                    default="",
+                    multiline=True,
+                    dynamic_prompts=True,
+                    display_name="User guidance",
+                    tooltip="User guidance applied to every transition when shared user guidance is on. Leave blank for no guidance.",
+                ),
+                io.DynamicCombo.Input(
+                    "image_count",
+                    display_name="number of images",
+                    options=options,
+                    tooltip="Number of images (N - 1 transitions, or N with loop all). Auto-synced when connected to a Gemini batch node.",
+                ),
+                io.Boolean.Input(
+                    "loop_all",
+                    default=False,
+                    display_name="loop all",
+                    tooltip="Include a closing last-to-first user guidance box. Auto-synced when connected to a Gemini batch node.",
+                ),
+                io.String.Input(
+                    "loop_guidance",
+                    default="",
+                    multiline=True,
+                    dynamic_prompts=True,
+                    display_name="Last image to first image",
+                    tooltip="Optional user guidance for closing the loop. Leave blank for Gemini to infer.",
+                ),
+            ],
+            outputs=[
+                UserGuidance.Output(
+                    "user_guidance",
+                    display_name="user guidance",
+                    tooltip="Connect to the user guidance input on H3 Google Gemini FLF Batch (API Key or Partner).",
+                ),
+            ],
+        )
+
+    @classmethod
+    def execute(cls, shared_guidance, shared_guidance_text, image_count, loop_all, loop_guidance):
+        count = int(image_count["image_count"])
+        pair_texts = tuple(str(image_count.get(f"guidance_{i}", "") or "") for i in range(1, count))
+        return io.NodeOutput(_UserGuidance(
+            shared=bool(shared_guidance),
+            shared_text=str(shared_guidance_text or ""),
+            pair_texts=pair_texts,
+            loop_text=str(loop_guidance or ""),
+        ))

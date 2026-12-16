@@ -3,12 +3,18 @@ import { api } from "../../scripts/api.js";
 
 const BATCH = "H3ExperimentsGeminiFLFBatch";
 const BATCH_API = "H3ExperimentsGeminiFLFBatchAPI";
+const GUIDANCE = "H3ExperimentsGeminiUserGuidance";
 const isBatchType = type => type === BATCH || type === BATCH_API;
 const isBatchNode = node => isBatchType(node?.comfyClass) || isBatchType(node?.type);
+const isGuidanceNode = node => node?.comfyClass === GUIDANCE || node?.type === GUIDANCE;
 const FLF = "H3ExperimentsFLFContinuationSchedule";
+const VIDEO_FLOW = "H3ExperimentsVideoFlowSchedule";
+const isScheduleType = type => type === FLF || type === VIDEO_FLOW;
+const isScheduleNode = node => isScheduleType(node?.comfyClass) || isScheduleType(node?.type);
 const imageName = i => `image_count.images.image_${i}`;
 const promptName = i => `image_count.prompt_${i}`;
 const isPromptSlot = name => name === "loop_prompt" || /^image_count\.prompt_\d+$/.test(name);
+const guidanceSlotName = /^(image_count\.guidance_\d+|loop_guidance)$/;
 const isInactive = node => node.mode === 2 || node.mode === 4;
 const widget = (node, name) => node.widgets.find(w => w.name === name);
 
@@ -46,7 +52,8 @@ function mirror(schedule, name, batch, target = name) {
 
 // Keep the controls and the single prompt above the paired sockets, like FLF.
 function layoutPairs(batch) {
-    batch.widgets_start_y = 28;
+    const hasGuidanceInput = () => batch.inputs.some(i => i.name === "user_guidance");
+    batch.widgets_start_y = hasGuidanceInput() ? 48 : 28;
     const prompt = widget(batch, "shared_prompt");
     prompt.computeLayoutSize = () => source(batch, "shared_prompt")
         ? { minHeight: 26, maxHeight: 26 } : { minHeight: 100, maxHeight: 180 };
@@ -81,6 +88,7 @@ function layoutPairs(batch) {
     batch.widgets.push(rows);
     const arrange = batch.arrange;
     batch.arrange = function () {
+        this.widgets_start_y = hasGuidanceInput() ? 48 : 28;
         arrange.call(this);
         let changed = false;
         function position(slot, x, y) {
@@ -89,6 +97,7 @@ function layoutPairs(batch) {
             changed = true;
         }
         position(this.inputs.find(i => i.name === "cycles"), 10, 14);
+        position(this.inputs.find(i => i.name === "user_guidance"), 10, 34);
         for (let i = 0; i < count(); i++) {
             const y = rows.y + 6 + (i + 0.5) * rowHeight;
             position(this.inputs.find(slot => slot.name === imageName(i + 1)), 10, y);
@@ -125,7 +134,7 @@ function disconnectPrompts(batch, schedule) {
 
 function linkedSchedule(batch) {
     if (!batch.properties.h3_flf_sync || !batch.graph) return;
-    const wired = batch.getOutputNodes(0)?.find(node => node.type === FLF &&
+    const wired = batch.getOutputNodes(0)?.find(node => isScheduleNode(node) &&
         source(node, promptName(1))?.origin_id === batch.id);
     if (wired) {
         batch.properties.h3_flf_schedule_id = wired.id;
@@ -137,8 +146,8 @@ function linkedSchedule(batch) {
     }
     const savedId = batch.properties.h3_flf_schedule_id;
     const saved = savedId != null && batch.graph.getNodeById(savedId);
-    const current = saved?.type === FLF ? source(saved, promptName(1)) : null;
-    if (saved?.type === FLF && (!current || current.origin_id === batch.id)) return saved;
+    const current = isScheduleNode(saved) ? source(saved, promptName(1)) : null;
+    if (isScheduleNode(saved) && (!current || current.origin_id === batch.id)) return saved;
     delete batch.properties.h3_flf_paused;
     delete batch.properties.h3_flf_schedule_id;
 }
@@ -201,10 +210,15 @@ function refresh(batch, schedule = linkedSchedule(batch)) {
     const cycles = count - 1 + Number(loop);
     const inactive = isInactive(batch);
     const state = batch.mode === 4 ? " · bypassed" : batch.mode === 2 ? " · muted" : "";
+    const scheduleKind = schedule && (schedule.comfyClass === VIDEO_FLOW || schedule.type === VIDEO_FLOW)
+        ? "VideoFlow"
+        : "FLF";
+    const itemWord = scheduleKind === "VideoFlow" ? "clips" : "images";
     gesture.label = schedule
-        ? `FLF #${schedule.id} · ${count} images · ${cycles} pair${cycles === 1 ? "" : "s"}${loop ? " · loop" : ""}${state}`
+        ? `${scheduleKind} #${schedule.id} · ${count} ${itemWord} · ${cycles} pair${cycles === 1 ? "" : "s"}${loop ? " · loop" : ""}${state}`
         : "Drop FLF cycles here";
     resize(batch, count, loop);
+    syncConnectedGuidance(batch);
     if (!schedule) return;
     for (let i = 1; i <= count; i++) {
         mirror(schedule, imageName(i), batch);
@@ -241,6 +255,9 @@ function attach(batch, schedule) {
             else if (widget(gemini, "shared_prompt")?.value) widget(batch, "shared_prompt").value = widget(gemini, "shared_prompt").value;
         }
     }
+    if (!source(batch, "user_guidance") && isBatchNode(gemini) && gemini !== batch && source(gemini, "user_guidance")) {
+        mirror(gemini, "user_guidance", batch, "user_guidance");
+    }
     if (isBatchNode(gemini) && gemini !== batch) {
         delete gemini.properties.h3_flf_paused;
         delete gemini.properties.h3_flf_schedule_id;
@@ -273,7 +290,7 @@ function setupBatch(batch) {
     const original = batch.onConnectInput;
     batch.onConnectInput = function (index, type, output, from, slot) {
         if (this.inputs[index]?.name !== "cycles") return original?.apply(this, arguments) ?? true;
-        if (from.type === FLF && slot === 2) queueMicrotask(() => attach(this, from));
+        if (isScheduleNode(from) && slot === 2) queueMicrotask(() => attach(this, from));
         return false;
     };
     const count = widget(batch, "image_count");
@@ -304,7 +321,8 @@ function setupBatch(batch) {
     const connections = batch.onConnectionsChange;
     batch.onConnectionsChange = function (side, slot) {
         const result = connections?.apply(this, arguments);
-        if ((side === 2 && slot === 0) || (side === 1 && this.inputs[slot]?.name === "shared_prompt")) {
+        const slotName = this.inputs[slot]?.name;
+        if ((side === 2 && slot === 0) || (side === 1 && (slotName === "shared_prompt" || slotName === "user_guidance"))) {
             queueMicrotask(() => refresh(this));
         }
         return result;
@@ -344,8 +362,258 @@ function watchSchedule(schedule) {
     };
 }
 
+function guidanceWidgetNames(count) {
+    return [
+        "shared_guidance",
+        "shared_guidance_text",
+        "image_count",
+        ...Array.from({ length: Math.max(0, count - 1) }, (_, i) => `image_count.guidance_${i + 1}`),
+        "loop_all",
+        "loop_guidance",
+    ];
+}
+
+function rememberGuidanceTexts(node) {
+    const saved = node.properties.h3_guidance_texts ??= {};
+    for (const w of node.widgets ?? []) {
+        if (guidanceSlotName.test(w.name)) saved[w.name] = w.value;
+    }
+}
+
+function linkedBatch(guidance) {
+    if (!guidance?.graph) return null;
+    const targets = guidance.getOutputNodes?.(0) ?? [];
+    const batches = targets.filter(target =>
+        isBatchNode(target) && source(target, "user_guidance")?.origin_id === guidance.id
+    );
+    if (!batches.length) return null;
+    return batches.find(node => !isInactive(node)) ?? batches[0];
+}
+
+function syncConnectedGuidance(batch) {
+    if (!batch?.graph) return;
+    const link = source(batch, "user_guidance");
+    const upstream = link && batch.graph.getNodeById(link.origin_id);
+    if (isGuidanceNode(upstream)) refreshGuidance(upstream);
+}
+
+function makeGuidanceSectionHeader(name, text) {
+    return {
+        type: "h3_guidance_header",
+        name,
+        serialize: false,
+        options: { serialize: false },
+        computeSize: width => [width, 26],
+        draw(ctx, _node, width, y) {
+            ctx.save();
+            ctx.strokeStyle = "#5e777f";
+            ctx.beginPath();
+            ctx.moveTo(12, y + 4);
+            ctx.lineTo(width - 12, y + 4);
+            ctx.stroke();
+            ctx.fillStyle = "#d3e7ec";
+            ctx.font = "bold 12px sans-serif";
+            ctx.fillText(text, 14, y + 20);
+            ctx.restore();
+        },
+    };
+}
+
+function refreshGuidance(node, batch = linkedBatch(node)) {
+    if (!node?.widgets || node.h3GuidanceRefreshing) return;
+    node.h3GuidanceRefreshing = true;
+    try {
+        rememberGuidanceTexts(node);
+        node.widgets = node.widgets.filter(w => w.type !== "h3_guidance_banner" && w.type !== "h3_guidance_header");
+
+        const sharedWidget = widget(node, "shared_guidance");
+        const sharedText = widget(node, "shared_guidance_text");
+        const countWidget = widget(node, "image_count");
+        const loopWidget = widget(node, "loop_all");
+        const loopText = widget(node, "loop_guidance");
+        if (!sharedWidget || !countWidget || !loopWidget) return;
+
+        const targetCount = Number(batch ? widget(batch, "image_count")?.value ?? countWidget.value : countWidget.value);
+        if (Number(countWidget.value) !== targetCount) countWidget.value = String(targetCount);
+        if (batch) loopWidget.value = widget(batch, "image_count.loop_all")?.value === true;
+
+        const count = Number(countWidget.value);
+        const loop = loopWidget.value === true;
+        const useShared = sharedWidget.value === true;
+        const cycles = count - 1 + Number(loop);
+
+        countWidget.hidden = loopWidget.hidden = Boolean(batch);
+
+        const bannerText = batch
+            ? `Synced with Gemini #${batch.id} · ${count} images · ${cycles} pair${cycles === 1 ? "" : "s"}${loop ? " · loop" : ""}`
+            : `Standalone · ${count} images · ${cycles} pair${cycles === 1 ? "" : "s"}${loop ? " · loop" : ""}`;
+        const banner = {
+            type: "h3_guidance_banner",
+            name: "h3_guidance_banner",
+            serialize: false,
+            options: { serialize: false },
+            computeSize: width => [width, 22],
+            draw(ctx, _node, width, y) {
+                ctx.save();
+                ctx.fillStyle = batch ? "#d3e7ec" : "#aaa";
+                ctx.font = "12px sans-serif";
+                ctx.fillText(bannerText, 14, y + 15, width - 28);
+                ctx.restore();
+            },
+        };
+
+        const saved = node.properties.h3_guidance_texts ??= {};
+        const pairWidgets = [];
+        for (let i = 1; i < count; i++) {
+            const w = widget(node, `image_count.guidance_${i}`);
+            if (!w) continue;
+            if (Object.hasOwn(saved, w.name)) w.value = saved[w.name];
+            if (!w.h3GuidanceCallback) {
+                const cb = w.callback;
+                w.callback = function (value) {
+                    (node.properties.h3_guidance_texts ??= {})[w.name] = value;
+                    return cb?.apply(this, arguments);
+                };
+                w.h3GuidanceCallback = true;
+            }
+            w.hidden = useShared;
+            w.computeLayoutSize = () => ({ minHeight: 84, maxHeight: 150 });
+            pairWidgets.push({ index: i, widget: w });
+        }
+
+        if (loopText) {
+            if (Object.hasOwn(saved, loopText.name)) loopText.value = saved[loopText.name];
+            if (!loopText.h3GuidanceCallback) {
+                const cb = loopText.callback;
+                loopText.callback = function (value) {
+                    (node.properties.h3_guidance_texts ??= {})[loopText.name] = value;
+                    return cb?.apply(this, arguments);
+                };
+                loopText.h3GuidanceCallback = true;
+            }
+            loopText.hidden = useShared || !loop;
+            loopText.computeLayoutSize = () => ({ minHeight: 84, maxHeight: 150 });
+        }
+
+        if (sharedText) {
+            sharedText.hidden = !useShared;
+            sharedText.computeLayoutSize = () => ({ minHeight: 110, maxHeight: 180 });
+        }
+
+        const managed = new Set([
+            sharedWidget, sharedText, countWidget, loopWidget, loopText,
+            ...pairWidgets.map(entry => entry.widget),
+        ].filter(Boolean));
+        const rest = node.widgets.filter(w => !managed.has(w));
+        const next = [banner, sharedWidget, countWidget, loopWidget];
+        if (sharedText) {
+            if (useShared) {
+                next.push(makeGuidanceSectionHeader(
+                    "h3_guidance_header_shared",
+                    `SHARED USER GUIDANCE  /  All ${cycles} pair${cycles === 1 ? "" : "s"}`,
+                ));
+            }
+            next.push(sharedText);
+        }
+        for (const { index, widget: pairWidget } of pairWidgets) {
+            if (!useShared) {
+                next.push(makeGuidanceSectionHeader(
+                    `h3_guidance_header_${index}`,
+                    `IMAGE ${index} → ${index + 1}  /  User guidance`,
+                ));
+            }
+            next.push(pairWidget);
+        }
+        if (loopText) {
+            if (!useShared && loop) {
+                next.push(makeGuidanceSectionHeader(
+                    "h3_guidance_header_loop",
+                    `IMAGE ${count} → 1  /  Loop user guidance`,
+                ));
+            }
+            next.push(loopText);
+        }
+        next.push(...rest);
+        node.widgets = next;
+
+        node.widgets_start_y = 28;
+        node.setSize([Math.max(440, node.size[0]), node.computeSize()[1]]);
+        node.setDirtyCanvas(true, true);
+    } finally {
+        node.h3GuidanceRefreshing = false;
+    }
+}
+
+function setupGuidance(node) {
+    const sharedWidget = widget(node, "shared_guidance");
+    if (sharedWidget) {
+        const cb = sharedWidget.callback;
+        sharedWidget.callback = function () {
+            const result = cb?.apply(this, arguments);
+            refreshGuidance(node);
+            return result;
+        };
+    }
+    const countWidget = widget(node, "image_count");
+    if (countWidget) {
+        const cb = countWidget.callback;
+        countWidget.callback = function () {
+            rememberGuidanceTexts(node);
+            const result = cb?.apply(this, arguments);
+            queueMicrotask(() => refreshGuidance(node));
+            return result;
+        };
+    }
+    const loopWidget = widget(node, "loop_all");
+    if (loopWidget) {
+        const cb = loopWidget.callback;
+        loopWidget.callback = function () {
+            const result = cb?.apply(this, arguments);
+            refreshGuidance(node);
+            return result;
+        };
+    }
+    const onConfigure = node.onConfigure;
+    node.onConfigure = function () {
+        const result = onConfigure?.apply(this, arguments);
+        rememberGuidanceTexts(this);
+        queueMicrotask(() => refreshGuidance(this));
+        return result;
+    };
+    const connections = node.onConnectionsChange;
+    node.onConnectionsChange = function (side, slot) {
+        const result = connections?.apply(this, arguments);
+        if (side === 2 && slot === 0) queueMicrotask(() => refreshGuidance(this));
+        return result;
+    };
+    refreshGuidance(node);
+}
+
 app.registerExtension({
     name: "H3Experiments.GeminiFLFBatch",
+    async beforeRegisterNodeDef(nodeType, nodeData) {
+        if (nodeData.name !== GUIDANCE) return;
+        const restore = nodeType.prototype.configure;
+        nodeType.prototype.configure = function (info) {
+            const countWidget = widget(this, "image_count");
+            if (countWidget) {
+                const names = guidanceWidgetNames(Number(countWidget.value));
+                this.widgets = names.map(name => widget(this, name)).filter(Boolean);
+            }
+            return restore?.call(this, info);
+        };
+        const serialize = nodeType.prototype.onSerialize;
+        nodeType.prototype.onSerialize = function (info) {
+            serialize?.apply(this, arguments);
+            const countWidget = widget(this, "image_count");
+            if (!countWidget) return;
+            const names = guidanceWidgetNames(Number(countWidget.value));
+            info.widgets_values = names
+                .map(name => widget(this, name))
+                .filter(Boolean)
+                .map(w => w.value);
+        };
+    },
     setup() {
         api.addEventListener("executing", ({ detail }) => {
             const batch = batchById(detail);
@@ -375,6 +643,7 @@ app.registerExtension({
     },
     nodeCreated(node) {
         if (isBatchType(node.comfyClass)) setupBatch(node);
-        if (node.comfyClass === FLF) watchSchedule(node);
+        if (isGuidanceNode(node)) setupGuidance(node);
+        if (isScheduleType(node.comfyClass)) watchSchedule(node);
     },
 });

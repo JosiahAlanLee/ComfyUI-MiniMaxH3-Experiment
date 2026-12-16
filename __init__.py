@@ -13,6 +13,7 @@ from .sampling.flow_continuation import (
     H3FlowBridgeSampler,
     H3FlowContinuationSampler,
 )
+from .sampling.video_flow_sampler import H3VideoFlowSampler
 from .sampling.custom_sigmas import H3CustomSigmas
 from .sampling.bypass_lora import H3BypassLoRA
 from .sampling.modality_lora import H3ModalityLoRA
@@ -32,12 +33,14 @@ from .conditioning.embedding_loader import MiniMaxH3EmbeddingLoader, MiniMaxH3Po
 from .conditioning.prompt_schedule import H3ContinuationPromptSchedule
 from .conditioning.continuation_i2v import H3ContinuationI2VSchedule
 from .conditioning.flf_chain import H3FLFContinuationSchedule, H3LoopClosingBridge
+from .conditioning.video_flow import H3VideoFlowSchedule
 from .conditioning.gemini_batch import (
     H3GeminiFLFBatch,
     H3GeminiFLFBatchAPI,
     H3GeminiFLFPair,
     H3GeminiFLFPairAPI,
     H3GeminiFLFResults,
+    H3GeminiUserGuidance,
 )
 from .conditioning.prompt_selector import H3PromptSelector
 from .conditioning.flf_motion import H3FLFMotionContinuity
@@ -81,16 +84,19 @@ NODE_CLASS_MAPPINGS = {
     "H3ExperimentsFlowContinuationSampler": H3FlowContinuationSampler,
     "H3ExperimentsFlowBridgeConditioning": H3FlowBridgeConditioning,
     "H3ExperimentsFlowBridgeSampler": H3FlowBridgeSampler,
+    "H3ExperimentsVideoFlowSampler": H3VideoFlowSampler,
     "H3ExperimentsLoadContinuationState": H3LoadContinuationState,
     "H3ExperimentsContinuationPromptSchedule": H3ContinuationPromptSchedule,
     "H3ExperimentsContinuationI2VSchedule": H3ContinuationI2VSchedule,
     "H3ExperimentsFLFContinuationSchedule": H3FLFContinuationSchedule,
+    "H3ExperimentsVideoFlowSchedule": H3VideoFlowSchedule,
     "H3ExperimentsLoopClosingBridge": H3LoopClosingBridge,
     "H3ExperimentsGeminiFLFBatch": H3GeminiFLFBatch,
     "H3ExperimentsGeminiFLFBatchAPI": H3GeminiFLFBatchAPI,
     "H3ExperimentsGeminiFLFPair": H3GeminiFLFPair,
     "H3ExperimentsGeminiFLFPairAPI": H3GeminiFLFPairAPI,
     "H3ExperimentsGeminiFLFResults": H3GeminiFLFResults,
+    "H3ExperimentsGeminiUserGuidance": H3GeminiUserGuidance,
     "H3ExperimentsPromptSelector": H3PromptSelector,
     "H3ExperimentsFLFMotionContinuity": H3FLFMotionContinuity,
     "H3ExperimentsMaskProfile": H3MaskProfile,
@@ -136,16 +142,19 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "H3ExperimentsFlowContinuationSampler": "H3 Flow Continuation Sampler (Beta)",
     "H3ExperimentsFlowBridgeConditioning": "H3 Flow Bridge Conditioning (Beta)",
     "H3ExperimentsFlowBridgeSampler": "H3 Flow Bridge Sampler (Beta)",
+    "H3ExperimentsVideoFlowSampler": "H3 Video Flow Sampler (Beta)",
     "H3ExperimentsLoadContinuationState": "H3 Load Continuation State (Beta)",
     "H3ExperimentsContinuationPromptSchedule": "H3 Continuation Prompt Schedule (Beta)",
     "H3ExperimentsContinuationI2VSchedule": "H3 Continuation I2V Schedule (Beta)",
     "H3ExperimentsFLFContinuationSchedule": "H3 FLF Continuation Schedule (Beta)",
+    "H3ExperimentsVideoFlowSchedule": "H3 Video Flow Schedule (Beta)",
     "H3ExperimentsLoopClosingBridge": "H3 Loop Closing Bridge",
     "H3ExperimentsGeminiFLFBatch": "H3 Google Gemini FLF Batch",
     "H3ExperimentsGeminiFLFBatchAPI": "H3 Google Gemini FLF Batch (API Key)",
     "H3ExperimentsGeminiFLFPair": "H3 Gemini FLF Pair (Internal)",
     "H3ExperimentsGeminiFLFPairAPI": "H3 Gemini FLF Pair API (Internal)",
     "H3ExperimentsGeminiFLFResults": "H3 Gemini FLF Results (Internal)",
+    "H3ExperimentsGeminiUserGuidance": "H3 Gemini User Guidance",
     "H3ExperimentsPromptSelector": "Prompt Selector",
     "H3ExperimentsFLFMotionContinuity": "H3 FLF Motion Continuity (Beta)",
     "H3ExperimentsMaskProfile": "H3 Mask Profile",

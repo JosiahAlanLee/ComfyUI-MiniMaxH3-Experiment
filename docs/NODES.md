@@ -532,6 +532,53 @@ API key instead of ComfyUI credits — with no Comfy.org account sign-in gate.
   **Custom model** option for any arbitrary Google AI Studio model ID.
 - Footer shows per-run cached/generated pair counts and total token usage
   (e.g. **6 cached · 2 generated · 12,480 tokens (API key)**).
+- Optional **user guidance** pipe input accepts either **H3 Gemini User Guidance**
+  (shared or per-transition guidance) or a plain `STRING`. Any non-empty guidance
+  is appended after the system prompt as `USER INPUT:\n<guidance>`, matching the
+  built-in `FFLF System Prompt` / `Img2Vid System Prompt` format while preserving
+  independent per-pair caching.
+
+## H3 Gemini User Guidance
+
+Find it under **MiniMax H3 Experiments / continuation** (`H3ExperimentsGeminiUserGuidance`).
+Single-pipe user guidance node for both **H3 Google Gemini FLF Batch** and
+**H3 Google Gemini FLF Batch (API Key)**:
+
+- Connect its **user guidance** output pipe to the **user guidance** input on
+  either Gemini batch node.
+- **shared user guidance** on (default): displays one shared multiline box applied
+  to every image pair. Leave blank for Gemini to infer transitions from the images alone.
+- **shared user guidance** off: displays an individual multiline box for each active
+  transition (`IMAGE 1 → 2`, `IMAGE 2 → 3`, …, plus `IMAGE N → 1` when `loop all` is on).
+  Image count and `loop all` auto-sync from the connected Gemini batch node (including
+  changes made on **H3 FLF Continuation Schedule**).
+- Editing a single transition's guidance only invalidates that pair's Gemini cache;
+  unchanged pairs remain cached. Bypassing the node (`Ctrl+B`) cleanly disables all
+  user guidance without unplugging the pipe.
+
+## H3 Video Flow Schedule & H3 Video Flow Sampler (Beta)
+
+Find both under **MiniMax H3 Experiments / continuation**
+(`H3ExperimentsVideoFlowSchedule`, `H3ExperimentsVideoFlowSampler`).
+Multi-clip real-video (and mixed video + still image) continuation workflow:
+
+- Connect **`VHS_LoadVideo`** / **`VHS_LoadVideoPath`** (for live preview,
+  `force_rate`, `skip_first_frames`, `frame_load_cap`, and `select_every_nth`) or
+  **`LoadImage`** directly into **`Clip 1..N`** on **H3 Video Flow Schedule**.
+  Optional per-clip **`Audio 1..N`** sockets preserve real camera audio when
+  `audio_vae` is connected.
+- Multi-frame inputs (`>= 5` frames) are automatically snapped down to H3's
+  `5 + 17k` frame grid and encoded into clean AV latents; 1-frame inputs act as
+  still anchors so videos and still images can be mixed freely in any order.
+- Drag **`cycles`** onto **H3 Google Gemini FLF Batch (API Key)** (or Partner)
+  to auto-wire clips, prompts, and **H3 Gemini User Guidance**. Multi-frame clips
+  automatically send Clip A's last encoded frame and Clip B's first frame to Gemini.
+- Supports **custom lengths** per transition, **trigger word**, **shared prompt**,
+  and **loop all** (pair with **H3 Loop Output Trim** after decoding to trim the
+  duplicated opening context cleanly).
+- **H3 Video Flow Sampler** runs the entire chain in one pass using exact
+  per-token Diffusion-Forcing ODE sampling (`_FlowContinuationSamplerImpl`),
+  preserving locked outer boundaries across every bridge.
 
 ## H3 FLF Continuation Schedule (Beta)
 
