@@ -32,10 +32,12 @@ class Flow(comfy.model_sampling.CONST, comfy.model_sampling.ModelSamplingAV):
 
 
 class TestPatcher:
-    writable_models = comfy.model_patcher.ModelPatcher.writable_models
+    if hasattr(comfy.model_patcher.ModelPatcher, "writable_models"):
+        writable_models = comfy.model_patcher.ModelPatcher.writable_models
 
     def __init__(self, model):
         self.model = model
+        self.load_device = torch.device(DEVICE)
         self.model_options = {}
 
     def is_dynamic(self):

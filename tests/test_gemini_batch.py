@@ -94,14 +94,16 @@ class GeminiBatchTests(unittest.IsolatedAsyncioTestCase):
         engine = engine or executor()
         engine.server.send_sync.reset_mock()
         with patch.object(execution.logging, "error"):
-            await engine.execute_async(graph, str(uuid4()),
-                                       extra_data={"api_key_comfy_org": "test-only", "client_id": "browser"},
-                                       execute_outputs=["334"])
+            run = await engine.execute_async(graph, str(uuid4()),
+                                             extra_data={"api_key_comfy_org": "test-only", "client_id": "browser"},
+                                             execute_outputs=["334"])
+        if run is None:
+            run = engine
         if error:
-            self.assertFalse(engine.success)
-            self.assertIn(error, str(engine.status_messages))
+            self.assertFalse(run.success)
+            self.assertIn(error, str(run.status_messages))
             return
-        self.assertTrue(engine.success, str(engine.status_messages)[:1200])
+        self.assertTrue(run.success, str(run.status_messages)[:1200])
         return [values[0] for values in engine.caches.outputs.get_local("334").outputs]
 
     def test_native_settings_and_registration(self):
@@ -230,7 +232,7 @@ class GeminiBatchTests(unittest.IsolatedAsyncioTestCase):
             await self.run_graph(graph, engine)
             self.assertEqual(summaries(), [])
             self.assertTrue(any(event == "execution_cached" and "334" in data["nodes"]
-                                for event, data in engine.status_messages))
+                                for event, data, *_ in (call.args for call in engine.server.send_sync.call_args_list)))
             graph["img4"]["inputs"]["number"] = 40
             await self.run_graph(graph, engine)
             self.assertEqual(summaries(), [{"cached": 6, "generated": 2, "credits": None}])
@@ -316,12 +318,14 @@ class GeminiBatchAPITests(unittest.IsolatedAsyncioTestCase):
         engine = engine or executor()
         engine.server.send_sync.reset_mock()
         with patch.object(execution.logging, "error"):
-            await engine.execute_async(graph, str(uuid4()), extra_data={"client_id": "browser"}, execute_outputs=["334"])
+            run = await engine.execute_async(graph, str(uuid4()), extra_data={"client_id": "browser"}, execute_outputs=["334"])
+        if run is None:
+            run = engine
         if error:
-            self.assertFalse(engine.success)
-            self.assertIn(error, str(engine.status_messages))
+            self.assertFalse(run.success)
+            self.assertIn(error, str(run.status_messages))
             return
-        self.assertTrue(engine.success, str(engine.status_messages)[:1200])
+        self.assertTrue(run.success, str(run.status_messages)[:1200])
         return [values[0] for values in engine.caches.outputs.get_local("334").outputs]
 
     def test_schema_is_not_partner_api_node_and_resolves_keys(self):

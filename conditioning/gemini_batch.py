@@ -393,6 +393,7 @@ class H3GeminiFLFBatch(io.ComfyNode):
                 io.Combo.Input("thinking_level", options=thinking.options, default="LOW",
                                display_name="thinking level", tooltip=thinking.tooltip),
             ]))
+        models.sort(key=lambda option: option.key != "Gemini 3.8 Flash")
         return io.Schema(
             node_id="H3ExperimentsGeminiFLFBatch",
             display_name="H3 Google Gemini FLF Batch",

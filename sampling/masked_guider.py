@@ -81,9 +81,16 @@ class H3MaskedGuider(comfy.samplers.CFGGuider):
             self.mask_cache = None
             self.mask_cache_bytes = 0
 
+        weights = []
+        for cond in conditions[:self.condition_count]:
+            region = comfy.samplers.get_area_and_mult(cond, x, timestep)
+            weight = region.mult if region is not None else None
+            if isinstance(weight, (int, float)):
+                weight = x.new_full((), weight).expand_as(x)
+            weights.append(weight)
+
         if self.blend_mode == "embedding_overlap":
-            regions = [comfy.samplers.get_area_and_mult(c, x, timestep) for c in conditions[:self.condition_count]]
-            weights = [r.mult if r is not None else torch.zeros_like(x) for r in regions]
+            weights = [w if w is not None else torch.zeros_like(x) for w in weights]
             if self.condition_count == 2:
                 shared = torch.minimum(*weights) * self.overlap_mix
                 contributions = enumerate((weights[0] - shared, weights[1] - shared, 2 * shared))
@@ -101,8 +108,7 @@ class H3MaskedGuider(comfy.samplers.CFGGuider):
                     pair_weights.append(2 * shared)
                 contributions = enumerate([*(w.clamp_min_(0) for w in remaining), *pair_weights])
         else:
-            regions = [comfy.samplers.get_area_and_mult(c, x, timestep) for c in conditions]
-            contributions = ((i, r.mult) for i, r in enumerate(regions) if r is not None)
+            contributions = ((i, w) for i, w in enumerate(weights) if w is not None)
         contributions = tuple((i, weight) for i, weight in contributions
                               if self.blend_mode != "embedding_overlap" or bool(weight.any()))
         count = torch.zeros_like(x)

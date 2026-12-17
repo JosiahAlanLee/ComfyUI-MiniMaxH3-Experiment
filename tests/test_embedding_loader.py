@@ -32,6 +32,7 @@ class EmbeddingLoaderTests(unittest.TestCase):
         clip.tokenizer = MiniMaxH3Tokenizer(embedding_directory=[str(folder)])
         clip.layer_idx = None
         clip.tokenizer_options = {}
+        clip.tokenizer_metadata = {}
         clip.use_clip_schedule = False
         clip.apply_hooks_to_conds = None
 
