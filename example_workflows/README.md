@@ -125,6 +125,11 @@ Key settings exposed on `H3 Flow Continuation Sampler`:
   `73`-frame windows and `39` for `90`-frame windows. With `loop_all` enabled,
   the closing cycle expands automatically on H3's `5 + 17k` grid so the loop
   bridge has full unconstrained frame latitude.
+- **Late-Block Style Anchor (Beta):** unbypassed by default (`style_attn`,
+  `strength = 0.26`, blocks `12–32`, sigma `1.0 → 0.88`, `temporal_blend = linear`)
+  to hold keyframe texture, grain, and color palette across long chains.
+  `end_sigma` can be lowered to `0.72` if style drifts between frames, though
+  lowering increases the likelihood of affecting motion.
 - **Optional KJNodes extras:** `Fast Preview` (`ModelPreviewOverrideKJ` +
   `taeh3.safetensors`) and `Sage Attention`
   (`MiniMaxH3MemoryEfficientSageAttentionPatch` + `sageattention`) are both

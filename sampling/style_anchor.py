@@ -302,11 +302,11 @@ class H3StyleAnchor(io.ComfyNode):
                 ),
                 io.Float.Input(
                     "strength",
-                    default=0.30,
+                    default=0.26,
                     min=0.0,
                     max=1.0,
                     step=0.02,
-                    tooltip="Style attention blend weight [0..1]. Sweet spot for blocks 12-32 (1.0->0.88) is 0.30 (cleanest motion/lowest boil) up to 0.50 (tightest keyframe hold).",
+                    tooltip="Style attention blend weight [0..1]. Sweet spot for blocks 12-32 (1.0->0.88) is 0.26 (cleanest motion/lowest boil) up to 0.50 (tightest keyframe hold).",
                 ),
                 io.Int.Input(
                     "start_block",
@@ -342,7 +342,7 @@ class H3StyleAnchor(io.ComfyNode):
                     max=1.0,
                     step=0.01,
                     display_name="end sigma",
-                    tooltip="Lowest sigma where style anchoring remains active (0.88 runs on Steps 1-4 of 8-step Safe Surreal and leaves Steps 5-8 pure H3 + Realism LoRA).",
+                    tooltip="Lowest sigma where style anchoring remains active (0.88 runs on Steps 1-4 of 8-step Safe Surreal and leaves Steps 5-8 pure H3 + Realism LoRA). Can be lowered to 0.72 if the style isn't holding between frames, at a higher likelihood of affecting motion.",
                 ),
                 io.Combo.Input(
                     "anchor_source",
@@ -377,9 +377,9 @@ class H3StyleAnchor(io.ComfyNode):
                 io.Combo.Input(
                     "temporal_blend",
                     options=list(TEMPORAL_BLENDS),
-                    default="off",
+                    default="linear",
                     display_name="temporal blend",
-                    tooltip="Crossfade style attention smoothly across frames from the start anchor (100% at frame 0) to the end anchor (100% at final frame): off = pooled anchor bank; cosine = smooth S-curve crossfade; linear = linear ramp.",
+                    tooltip="Crossfade style attention smoothly across frames from the start anchor (100% at frame 0) to the end anchor (100% at final frame): linear = linear ramp (default); cosine = smooth S-curve crossfade; off = pooled anchor bank.",
                 ),
             ],
             outputs=[io.Model.Output(display_name="model")],
@@ -390,7 +390,7 @@ class H3StyleAnchor(io.ComfyNode):
         cls,
         model,
         mode="style_attn",
-        strength=0.30,
+        strength=0.26,
         start_block=12,
         end_block=32,
         start_sigma=1.0,
@@ -399,7 +399,7 @@ class H3StyleAnchor(io.ComfyNode):
         adain_strength=0.10,
         temperature=1.0,
         schedule="constant",
-        temporal_blend="off",
+        temporal_blend="linear",
     ) -> io.NodeOutput:
         diffusion_model = model.get_model_object("diffusion_model")
         if not isinstance(diffusion_model, MiniMaxH3Model):

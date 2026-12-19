@@ -44,11 +44,12 @@ How it works:
   blocks **`0–11`** and stopping before AnimateDiff V2's **`34–37`** attention peak and final cooking
   blocks **`33–49`**) and only within **`[end_sigma, start_sigma]`** (default **`1.0 → 0.88`**, steering
   Steps 1–4 of 8-step `I2V - Safe Surreal` onto the input style basin while leaving Steps 5–8 completely
-  untouched for clean native H3 + Realism LoRA denoising).
+  untouched for clean native H3 + Realism LoRA denoising; `end_sigma` can be lowered to **`0.72`** if the
+  style isn't holding between frames, though lowering it increases the likelihood of affecting motion).
 - Inside each active block's attention, snapshots **un-rotated** (pre-RoPE) RMS-normalized queries (`video`)
   and keys/values from the clean input keyframe tokens (`cond` / `ref_img`), computes position-invariant
   style cross-attention (`temperature = 1.0`), and blends it into the `video` attention output by
-  `strength` (default **`0.30`**; `0.30–0.50` is the clean sweet spot). Because RoPE is omitted on the style
+  `strength` (default **`0.26`**; `0.26–0.50` is the clean sweet spot). Because RoPE is omitted on the style
   branch, surface texture, grain, and lighting transfer cleanly without spatial lock or double-exposure ghosting.
 - Hand-off with late-block MLP Realism LoRAs (such as `minimax_h3_open_regenerate_2k_refiner` at `0.78 → 0.0`):
   Style Anchor (`1.0 → 0.88`) locks the style basin during high-noise steps and turns completely off before
@@ -58,7 +59,7 @@ How it works:
 - Modes: **`style_attn`** (recommended default) and **`style_attn_adain`** (adds gentle attention-output
   channel AdaIN; keep `adain_strength <= 0.15` to avoid skin crackle). On `cond`-free closing loop cycles,
   `anchor_source = cond_only` automatically falls back to the locked head + tail latent rows.
-- **`temporal_blend`** (`off` / `cosine` / `linear`): smoothly crossfades style attention across frames from
+- **`temporal_blend`** (`linear` default / `cosine` / `off`): smoothly crossfades style attention across frames from
   100% start anchor at frame 0 to 100% end anchor at the final frame (Cycle 1 uses start `cond` → end `cond`;
   Cycles 2+ use carried opening prefix → clean incoming `cond`; closing loops use locked head → locked tail).
 

@@ -75,6 +75,18 @@ class StyleAnchorTests(unittest.TestCase):
         schema = self.node.define_schema()
         schema.finalize()
         schema.validate()
+        defaults = {inp.id: getattr(inp, "default", None) for inp in schema.inputs}
+        self.assertEqual(defaults["mode"], "style_attn")
+        self.assertAlmostEqual(defaults["strength"], 0.26, places=6)
+        self.assertEqual(defaults["start_block"], 12)
+        self.assertEqual(defaults["end_block"], 32)
+        self.assertAlmostEqual(defaults["start_sigma"], 1.0, places=6)
+        self.assertAlmostEqual(defaults["end_sigma"], 0.88, places=6)
+        self.assertEqual(defaults["anchor_source"], "cond_only")
+        self.assertAlmostEqual(defaults["adain_strength"], 0.10, places=6)
+        self.assertAlmostEqual(defaults["temperature"], 1.0, places=6)
+        self.assertEqual(defaults["schedule"], "constant")
+        self.assertEqual(defaults["temporal_blend"], "linear")
 
     def test_sigma_gating_is_exact_passthrough_outside_range(self):
         base_v, base_a = self._run_forward(self.patcher, 0.80)
