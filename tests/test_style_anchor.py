@@ -1,0 +1,181 @@
+import unittest
+
+import test_masked_guider as harness
+import test_regional_attention as regional_tests
+import torch
+
+import comfy.nested_tensor
+from comfy.model_patcher import ModelPatcher
+from comfy_extras.nodes_custom_sampler import Guider_Basic, Noise_RandomNoise
+from comfy_extras.nodes_minimax_h3 import video_latent_t
+from h3_guider_test.sampling import continuation as c
+from h3_guider_test.sampling import flow_continuation as fc
+from h3_guider_test.sampling import style_anchor as sa
+
+
+class StyleAnchorTests(unittest.TestCase):
+    def setUp(self):
+        self.fixture = regional_tests.RegionalAttentionTests()
+        self.fixture.setUp()
+        self.base = regional_tests.tiny_model()
+        self.patcher = ModelPatcher(self.base, torch.device(harness.DEVICE), torch.device("cpu"))
+        self.node = harness.pack.NODE_CLASS_MAPPINGS["H3ExperimentsStyleAnchor"]
+
+    def _run_forward(self, patcher, sigma_val, cond_mode="dest_only"):
+        frames = 22
+        vid = torch.randn(1, 24, video_latent_t(frames), 4, 6, generator=torch.Generator().manual_seed(11))
+        aud = torch.randn(1, 32, 2, c.audio_tick(frames), generator=torch.Generator().manual_seed(12))
+        emb, meta = self.fixture.conditions[0]
+        clean_meta = {k: v for k, v in meta.items() if k not in ("mask", "mask_strength", "strength")}
+        if cond_mode == "flf_pair":
+            clean_meta["minimax_keyframes"] = [
+                {
+                    "resolved_frame_index": 0,
+                    "latent": torch.randn(1, 24, 1, 4, 6, generator=torch.Generator().manual_seed(13)),
+                },
+                {
+                    "resolved_frame_index": frames - 1,
+                    "latent": torch.randn(1, 24, 1, 4, 6, generator=torch.Generator().manual_seed(14)),
+                },
+            ]
+        elif cond_mode == "dest_only":
+            clean_meta["minimax_keyframes"] = [
+                {
+                    "resolved_frame_index": frames - 1,
+                    "latent": torch.randn(1, 24, 1, 4, 6, generator=torch.Generator().manual_seed(13)),
+                },
+            ]
+        elif cond_mode == "start_only":
+            clean_meta["minimax_keyframes"] = [
+                {
+                    "resolved_frame_index": 0,
+                    "latent": torch.randn(1, 24, 1, 4, 6, generator=torch.Generator().manual_seed(13)),
+                },
+            ]
+        else:
+            clean_meta.pop("minimax_keyframes", None)
+
+        g = Guider_Basic(patcher)
+        g.set_conds([[emb, clean_meta]])
+        noise = Noise_RandomNoise(99)
+        sigmas = torch.tensor([sigma_val, 0.0], dtype=torch.float32)
+        target = {"samples": comfy.nested_tensor.NestedTensor((vid, aud))}
+        out = g.sample(
+            noise.generate_noise(target),
+            target["samples"],
+            fc._FlowContinuationSamplerImpl(solver="euler"),
+            sigmas,
+            disable_pbar=True,
+            seed=99,
+        )
+        return out.unbind()
+
+    def test_registration_and_schema(self):
+        self.assertIn("H3ExperimentsStyleAnchor", harness.pack.NODE_CLASS_MAPPINGS)
+        schema = self.node.define_schema()
+        schema.finalize()
+        schema.validate()
+
+    def test_sigma_gating_is_exact_passthrough_outside_range(self):
+        base_v, base_a = self._run_forward(self.patcher, 0.80)
+        patched = self.node.execute(
+            self.patcher,
+            mode="style_attn",
+            strength=0.30,
+            start_block=0,
+            end_block=len(self.base.diffusion_model.blocks) - 1,
+            start_sigma=1.0,
+            end_sigma=0.88,
+        ).result[0]
+        out_v, out_a = self._run_forward(patched, 0.80)
+        torch.testing.assert_close(out_v, base_v, rtol=0, atol=0)
+        torch.testing.assert_close(out_a, base_a, rtol=0, atol=0)
+
+    def test_modes_and_schedules_modify_video_and_handle_cond_free_loop(self):
+        base_v, _ = self._run_forward(self.patcher, 0.92, cond_mode="dest_only")
+        for mode in sa.MODES:
+            for schedule in sa.SCHEDULES:
+                with self.subTest(mode=mode, schedule=schedule):
+                    patched = self.node.execute(
+                        self.patcher,
+                        mode=mode,
+                        strength=0.30,
+                        start_block=0,
+                        end_block=len(self.base.diffusion_model.blocks) - 1,
+                        start_sigma=1.0,
+                        end_sigma=0.88,
+                        anchor_source="cond_only",
+                        adain_strength=0.10,
+                        temperature=1.0,
+                        schedule=schedule,
+                    ).result[0]
+                    out_v, _ = self._run_forward(patched, 0.92, cond_mode="dest_only")
+                    self.assertTrue(torch.isfinite(out_v).all())
+                    self.assertGreater((out_v - base_v).abs().max().item(), 1e-5)
+
+                    out_loop_v, _ = self._run_forward(patched, 0.92, cond_mode="none")
+                    self.assertTrue(torch.isfinite(out_loop_v).all())
+
+    def test_temporal_blend_modes_across_all_keyframe_layouts(self):
+        # Verify cosine and linear crossfade work cleanly across flf_pair, dest_only, start_only, and cond-free loop
+        flat_patcher = self.node.execute(
+            self.patcher,
+            mode="style_attn",
+            strength=0.30,
+            start_block=0,
+            end_block=len(self.base.diffusion_model.blocks) - 1,
+            start_sigma=1.0,
+            end_sigma=0.88,
+            temporal_blend="off",
+        ).result[0]
+        flat_flf, _ = self._run_forward(flat_patcher, 0.92, cond_mode="flf_pair")
+        flat_dest, _ = self._run_forward(flat_patcher, 0.92, cond_mode="dest_only")
+
+        for blend in ("cosine", "linear"):
+            with self.subTest(temporal_blend=blend):
+                patched = self.node.execute(
+                    self.patcher,
+                    mode="style_attn",
+                    strength=0.30,
+                    start_block=0,
+                    end_block=len(self.base.diffusion_model.blocks) - 1,
+                    start_sigma=1.0,
+                    end_sigma=0.88,
+                    temporal_blend=blend,
+                ).result[0]
+                out_flf, _ = self._run_forward(patched, 0.92, cond_mode="flf_pair")
+                out_dest, _ = self._run_forward(patched, 0.92, cond_mode="dest_only")
+                out_start, _ = self._run_forward(patched, 0.92, cond_mode="start_only")
+                out_loop, _ = self._run_forward(patched, 0.92, cond_mode="none")
+                for tensor in (out_flf, out_dest, out_start, out_loop):
+                    self.assertTrue(torch.isfinite(tensor).all())
+                # Distinct A->B temporal blend differs from pooled flat attention on FLF pair & dest-only cycles
+                self.assertGreater((out_flf - flat_flf).abs().max().item(), 1e-5)
+                self.assertGreater((out_dest - flat_dest).abs().max().item(), 1e-5)
+
+    def test_ramp_in_schedule_scales_strength_monotonically(self):
+        self.assertEqual(sa._sigma_scale(0.95, 0.92, 0.0, "ramp_in"), 0.0)
+        s_hi = sa._sigma_scale(0.92, 0.92, 0.0, "ramp_in")
+        s_mid = sa._sigma_scale(0.46, 0.92, 0.0, "ramp_in")
+        s_lo = sa._sigma_scale(0.0, 0.92, 0.0, "ramp_in")
+        self.assertAlmostEqual(s_hi, 0.25, places=6)
+        self.assertGreater(s_mid, s_hi)
+        self.assertAlmostEqual(s_lo, 1.0, places=6)
+
+    def test_zero_strength_is_exact_noop(self):
+        base_v, _ = self._run_forward(self.patcher, 0.92)
+        patched = self.node.execute(
+            self.patcher,
+            mode="style_attn",
+            strength=0.0,
+            start_block=0,
+            end_block=len(self.base.diffusion_model.blocks) - 1,
+            start_sigma=1.0,
+            end_sigma=0.0,
+        ).result[0]
+        out_v, _ = self._run_forward(patched, 0.92)
+        torch.testing.assert_close(out_v, base_v, rtol=0, atol=0)
+
+
+if __name__ == "__main__":
+    unittest.main()

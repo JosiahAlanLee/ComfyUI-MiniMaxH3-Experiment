@@ -87,6 +87,36 @@ class MaskProfileTests(unittest.TestCase):
                 expected = TF.gaussian_blur(self.mask.unsqueeze(1), kernel).squeeze(1) if blur else self.mask
                 torch.testing.assert_close(a, expected, atol=2e-6, rtol=1e-5)
 
+    def test_outward_overlap_keeps_both_cores_at_one_and_fades_outward(self):
+        before = self.mask.clone()
+        a, b = Profile().profile(self.mask, "outward_overlap", outer_fade=20, curve="linear")
+        torch.testing.assert_close(self.mask, before)
+        self.assertTrue(bool(((a >= 0) & (a <= 1) & (b >= 0) & (b <= 1)).all()))
+        # Every pixel inside A stays 1.0; every pixel inside B stays 1.0 (zero thinning, sum >= 1 everywhere)
+        self.assertTrue(bool(a[:, :, 30:130].eq(1.0).all()))
+        self.assertTrue(bool(b[:, :, :30].eq(1.0).all()))
+        self.assertTrue(bool(b[:, :, 130:].eq(1.0).all()))
+        self.assertTrue(bool((a + b >= 1.0 - 1e-6).all()))
+        # Pure cores stay strictly isolated beyond outer_fade
+        self.assertEqual(float(b[0, 32, 80]), 0.0)
+        self.assertEqual(float(a[0, 32, 5]), 0.0)
+        # Immediate neighbors across contour fade outward from ~1.0 -> 0.0
+        self.assertAlmostEqual(float(a[0, 32, 29]), 1.0 - 0.5 / 20.0, places=5)
+        self.assertAlmostEqual(float(b[0, 32, 30]), 1.0 - 0.5 / 20.0, places=5)
+        self.assertEqual(float(a[0, 32, 9]), 0.0)
+        self.assertEqual(float(b[0, 32, 50]), 0.0)
+
+        # outer_fade = 0 gives exact binary complementary regions; empty/full frames stay clean
+        a0, b0 = Profile().profile(self.mask, "outward_overlap", outer_fade=0)
+        torch.testing.assert_close(a0, self.mask)
+        torch.testing.assert_close(b0, 1.0 - self.mask)
+        edge = self.mask.clone()
+        edge[0] = 0
+        edge[1] = 1
+        ae, be = Profile().profile(edge, "outward_overlap", outer_fade=20)
+        self.assertTrue(bool(ae[0].eq(0).all() and be[0].eq(1).all()))
+        self.assertTrue(bool(ae[1].eq(1).all() and be[1].eq(0).all()))
+
 
 if __name__ == "__main__":
     torch.set_num_threads(2)

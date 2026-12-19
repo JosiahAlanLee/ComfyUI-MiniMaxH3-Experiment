@@ -32,6 +32,36 @@ conversion stays aligned with the chosen curve:
 - **I2V - Surreal (shift 7, 1.0 anchor)** (`shift_video = 7.0`, `shift_audio = 3.0`)
 - **I2V - Safe Surreal (shift 8, 1.0 anchor)** (`shift_video = 8.0`, `shift_audio = 3.0`)
 
+## H3 Late-Block Style Anchor (Beta)
+
+**H3 Late-Block Style Anchor (Beta)** (`H3ExperimentsStyleAnchor`, under **MiniMax H3 Experiments / sampling**)
+prevents long multi-image MiniMax H3 continuation chains from drifting into glossy base-model 3D/plastic
+textures without needing descriptive style prompts or sacrificing smooth AnimateDiff morphing.
+
+How it works:
+
+- Hooks only a clean mid-network block window (default **`12–32`**, skipping early anatomy/expression
+  blocks **`0–11`** and stopping before AnimateDiff V2's **`34–37`** attention peak and final cooking
+  blocks **`33–49`**) and only within **`[end_sigma, start_sigma]`** (default **`1.0 → 0.88`**, steering
+  Steps 1–4 of 8-step `I2V - Safe Surreal` onto the input style basin while leaving Steps 5–8 completely
+  untouched for clean native H3 + Realism LoRA denoising).
+- Inside each active block's attention, snapshots **un-rotated** (pre-RoPE) RMS-normalized queries (`video`)
+  and keys/values from the clean input keyframe tokens (`cond` / `ref_img`), computes position-invariant
+  style cross-attention (`temperature = 1.0`), and blends it into the `video` attention output by
+  `strength` (default **`0.30`**; `0.30–0.50` is the clean sweet spot). Because RoPE is omitted on the style
+  branch, surface texture, grain, and lighting transfer cleanly without spatial lock or double-exposure ghosting.
+- Hand-off with late-block MLP Realism LoRAs (such as `minimax_h3_open_regenerate_2k_refiner` at `0.78 → 0.0`):
+  Style Anchor (`1.0 → 0.88`) locks the style basin during high-noise steps and turns completely off before
+  Realism LoRA (`0.78 → 0.0`) finishes sharpening the cooked frames on Steps 7–8.
+- Wire right after `MiniMaxH3MemoryEfficientSageAttentionPatch` (or `MiniMaxH3SigmaShift` when SageAttention
+  is unused) and before `BasicGuider`.
+- Modes: **`style_attn`** (recommended default) and **`style_attn_adain`** (adds gentle attention-output
+  channel AdaIN; keep `adain_strength <= 0.15` to avoid skin crackle). On `cond`-free closing loop cycles,
+  `anchor_source = cond_only` automatically falls back to the locked head + tail latent rows.
+- **`temporal_blend`** (`off` / `cosine` / `linear`): smoothly crossfades style attention across frames from
+  100% start anchor at frame 0 to 100% end anchor at the final frame (Cycle 1 uses start `cond` → end `cond`;
+  Cycles 2+ use carried opening prefix → clean incoming `cond`; closing loops use locked head → locked tail).
+
 ## H3 Rectified Flow Inversion and Motion Transfer (Beta)
 
 Five nodes under **MiniMax H3 Experiments / rf_inversion** implement Rectified Flow
@@ -207,6 +237,33 @@ Validated with CPU tiny-model equivalence, isolation, export/reload, composition
 and checkpoint-header tests. Restart ComfyUI after active jobs finish and refresh
 the browser to register the node.
 
+## H3 Masked LoRA Split (Beta)
+
+**H3 Masked LoRA Split (Beta)** (`H3ExperimentsMaskedLoRASplit`, under **MiniMax H3 Experiments / sampling**)
+applies two different MiniMax H3 LoRAs to separate static or animated spatial mask regions in a **single
+shared denoising pass** (no duplicate latent branches or filler branch required).
+
+- **Wiring:** `UNETLoader -> Global Speed LoRA (H3 Bypass LoRA) -> MiniMaxH3SigmaShift -> [optional SageAttention] -> H3 Masked LoRA Split -> BasicGuider -> SamplerCustomAdvanced`.
+- **Single-mask or dual-mask & overlap mode:** Connect **`mask_a`** (white = Region A / `LoRA A`). Leave
+  **`mask_b`** disconnected to automatically use complementary `1 - mask_a` with zero gaps, or connect an
+  explicit `mask_b` (such as `H3 Mask Profile`'s `mask_B` in **`outward_overlap`** mode, which keeps both
+  regions at 100% inside their own boundaries and fades outward `1.0 → 0.0` over `outer_fade` pixels into
+  the opposite region with zero thinning). **`overlap_mode`** controls overlapping masks (`w_A + w_B > 1`):
+  - **`normalize` (default):** scales overlapping LoRA weights so `w_A + w_B <= 1` (`0.5 / 0.5` at the contour).
+  - **`additive`:** keeps unnormalized mask weights (up to `1.0 + 1.0` stacked additively in the overlap).
+- **Optional feather:** Set **`feather (px)`** to `0` for a razor-sharp boundary (or to preserve an upstream
+  `H3 Mask Profile` feather), or increase it to smoothly mix `LoRA A` and `LoRA B` inside the boundary band.
+- **Region attention isolation (`region_interaction`):**
+  - **`0.0` (default):** Pure Region A and pure Region B tokens cannot attend to each other; only tokens
+    inside the feathered overlap can see and mix both regions. Shared `text` and `audio` readback into
+    spatial regions are also gated so neither acts as a hidden relay.
+  - **`0.01–0.99`:** Smoothly blends cross-region visibility across boundaries.
+  - **`1.0`:** Full global attention (skips attention-forward override so SageAttention stays active while
+    LoRA weights remain spatially masked).
+- **Float bypass & sigma gating:** Runs in float bypass mode on INT8/NVFP4 checkpoints, supports independent
+  `start_sigma`/`end_sigma` windows for `LoRA A` and `LoRA B`, stacks safely with `H3 Bypass LoRA Loader` /
+  `H3 Selective LoRA`, and optionally masks/isolates `cond` keyframe tokens (`mask keyframes (cond)`).
+
 ## H3 Modality LoRA (Beta)
 
 Replace the speed-LoRA loader: **Load Diffusion Model -> H3 Modality LoRA ->
@@ -324,12 +381,14 @@ exact song duration needed for a continuation chain and slices your track
 before sampling (for `PreviewAudio`, lossless muxing, or direct input into
 `H3 Flow Continuation Sampler`'s `song_audio` at `song_start_seconds = 0`).
 
-- Connect **`cycles`** (and optionally **`LATENT`** to auto-read `window_frames`)
-  from **H3 FLF Continuation Schedule (Beta)**, plug in your song **`AUDIO`**,
-  match `context_frames` and `loop_all`, and type **`start_time`** in either
+- Connect **`latent_image`** and **`cycles`** from **H3 FLF Continuation Schedule (Beta)**
+  so the FLF window length is read automatically (no separate song-window knob to keep in sync),
+  and optionally connect **`conditioning`** to automatically sync **`loop_all`**,
+  **`custom_lengths`**, and **`H3 Loop Closing Bridge`** extra frames.
+- Plug in your song **`AUDIO`**, match `context_frames`, and type **`start_time`** in either
   `MM:SS(.ms)` (`1:23.5`) or decimal seconds (`83.5`).
 - Leave **`end_time`** blank to auto-slice the exact total duration needed
-  (`window + (cycles - 1) * (window - context)`, or the exact trimmed loop
+  (`window + (cycles - 1) * (window - context)`, custom per-cycle sums, or the exact trimmed loop
   duration when `loop_all` is on), or enter an explicit `end_time` to cut the
   song shorter so H3 freely continues the remaining audio.
 - Outputs the trimmed **`audio`**, total **`frames`**, **`seconds`**, snapped

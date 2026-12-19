@@ -13,10 +13,10 @@ class H3MaskProfile:
     def INPUT_TYPES(cls):
         return {"required": {
             "mask": ("MASK",),
-            "mode": (["original", "gaussian", "interior_gradient", "average_inside"], {"default": "interior_gradient", "tooltip": "original: use the input weights. gaussian: blur them. interior_gradient: pure A core with inward and outward fades. average_inside: averaged A+B inside white, B outside (use embedding_overlap with overlap_mix=1)."}),
+            "mode": (["original", "gaussian", "interior_gradient", "outward_overlap", "average_inside"], {"default": "interior_gradient", "tooltip": "original: use the input weights. gaussian: blur them. interior_gradient: pure A core with inward and outward fades. outward_overlap: keep both A and B at 100% inside their own regions and extend an outward 1->0 gradient of outer_fade pixels into the opposite region (sum >= 1, zero gaps). average_inside: averaged A+B inside white, B outside (use embedding_overlap with overlap_mix=1)."}),
             "transition_width": ("FLOAT", {"default": 96.0, "min": 0.0, "max": 4096.0, "step": 1.0, "tooltip": "Interior gradient only. Distance inward from the white boundary to pure A, in input-mask pixels. Increase to shrink the pure-A core; zero disables the inward fade."}),
-            "outer_fade": ("FLOAT", {"default": 24.0, "min": 0.0, "max": 4096.0, "step": 1.0, "tooltip": "Interior gradient only. Fade outside the boundary from A weight 0.25 to zero over this many input-mask pixels. At zero, the inward gradient reaches zero at the boundary instead."}),
-            "curve": (["smoothstep", "linear"], {"default": "smoothstep", "tooltip": "Interior gradient only. Smoothstep eases the transitions; linear gives a straight ramp."}),
+            "outer_fade": ("FLOAT", {"default": 24.0, "min": 0.0, "max": 4096.0, "step": 1.0, "tooltip": "Interior gradient and outward_overlap. In interior_gradient: fades outside the boundary from 0.25 to 0. In outward_overlap: fades each region outward from 1.0 to 0.0 into the opposite region over this many pixels (0 = hard binary boundary)."}),
+            "curve": (["smoothstep", "linear"], {"default": "smoothstep", "tooltip": "Interior gradient and outward_overlap. Smoothstep eases the transitions; linear gives a straight ramp."}),
             "blur": ("INT", {"default": 32, "min": 0, "max": 256, "step": 1, "tooltip": "Gaussian mode only. Same kernel-size meaning as Essentials Mask Fix blur, using a fast separable Gaussian."}),
         }}
 
@@ -34,6 +34,29 @@ class H3MaskProfile:
         a = mask.float().clamp(0, 1)
         if mode == "average_inside":
             a = a * .5
+        elif mode == "outward_overlap":
+            frames = a.cpu().numpy()
+            out_a = np.empty_like(frames)
+            out_b = np.empty_like(frames)
+            for i, frame in enumerate(frames):
+                inside = frame >= .5
+                if not inside.any():
+                    out_a[i] = 0.0
+                    out_b[i] = 1.0
+                    continue
+                if inside.all():
+                    out_a[i] = 1.0
+                    out_b[i] = 0.0
+                    continue
+                if outer_fade > 0:
+                    dist_out_a = ndimage.distance_transform_edt(~inside).astype(np.float32) - .5
+                    dist_out_b = ndimage.distance_transform_edt(inside).astype(np.float32) - .5
+                    out_a[i] = np.where(inside, 1.0, ramp(1.0 - dist_out_a / outer_fade, curve))
+                    out_b[i] = np.where(~inside, 1.0, ramp(1.0 - dist_out_b / outer_fade, curve))
+                else:
+                    out_a[i] = inside.astype(np.float32)
+                    out_b[i] = (~inside).astype(np.float32)
+            return (torch.from_numpy(out_a).to(mask.device), torch.from_numpy(out_b).to(mask.device))
         elif mode in ("gaussian", "interior_gradient"):
             frames = a.cpu().numpy()
             result = np.empty_like(frames)

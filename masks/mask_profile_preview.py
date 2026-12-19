@@ -35,7 +35,8 @@ class H3MaskProfilePreview(nodes.PreviewImage):
         comparison = Image.new("RGB", (width * 3, height + 64), "#202020")
         draw = ImageDraw.Draw(comparison)
         font = ImageFont.load_default(size=16)
-        for column, (title, values) in enumerate((("Original", frame), ("A - altered", a), ("B - complement", b))):
+        b_title = "B - outward overlap" if mode == "outward_overlap" else "B - complement"
+        for column, (title, values) in enumerate((("Original", frame), ("A - altered", a), (b_title, b))):
             pixels = (values[0].numpy() * 255).round().astype(np.uint8)
             comparison.paste(Image.fromarray(pixels).convert("RGB"), (column * width, 32))
             draw.text((column * width + 8, 6), title, font=font, fill="white")

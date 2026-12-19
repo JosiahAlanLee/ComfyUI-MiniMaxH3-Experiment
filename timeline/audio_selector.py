@@ -1,10 +1,9 @@
 import math
 import re
 
-import torch
-
 from comfy_extras.nodes_minimax_h3 import FPS
-from ..sampling.continuation import av_streams, final_cycle_window, frame_count
+from ..conditioning.prompt_schedule import SCHEDULE_KEY
+from ..sampling.continuation import av_streams, final_cycle_window, frame_count, resolve_cycle_windows
 from ..sampling.flow_continuation import fit_flow_context
 
 
@@ -46,7 +45,14 @@ def format_timecode(seconds):
     return f"{mins}:{rem:05.2f}"
 
 
-def continuation_total_frames(window_frames, cycles, context_frames, loop_all=False, closing_extra_frames=0):
+def continuation_total_frames(
+    window_frames,
+    cycles,
+    context_frames,
+    loop_all=False,
+    closing_extra_frames=0,
+    cycle_windows=None,
+):
     """Exact final output frame count (and snapped context) for a flow continuation chain."""
     window = int(window_frames)
     cycles = int(cycles)
@@ -54,6 +60,16 @@ def continuation_total_frames(window_frames, cycles, context_frames, loop_all=Fa
         raise ValueError(f"window_frames must be on H3's 5 + 17*n grid (e.g. 56, 73, 90, 107), got {window}.")
     if cycles < 1:
         raise ValueError("cycles must be at least 1.")
+    if cycle_windows is not None:
+        if len(cycle_windows) != cycles:
+            raise ValueError(f"cycle_windows length ({len(cycle_windows)}) must match cycles ({cycles}).")
+        if cycles == 1 and not loop_all:
+            return int(cycle_windows[0]), min(int(context_frames), int(cycle_windows[0]))
+        context = fit_flow_context(context_frames, window)
+        if loop_all and cycles < 2:
+            raise ValueError("loop_all requires at least 2 cycles.")
+        raw_frames = int(cycle_windows[0]) + sum(int(w) - context for w in cycle_windows[1:])
+        return (raw_frames - context if loop_all else raw_frames), context
     if cycles == 1 and not loop_all:
         final_window = final_cycle_window(
             window, context_frames, loop_all=False, extra_frames=closing_extra_frames, has_history=False
@@ -71,6 +87,12 @@ def continuation_total_frames(window_frames, cycles, context_frames, loop_all=Fa
     return window + (cycles - 2) * (window - context) + (final_window - context), context
 
 
+def _conditioning_sources(conditioning):
+    if not conditioning:
+        return []
+    return [meta for _, meta in conditioning if isinstance(meta, dict)]
+
+
 class H3ContinuationAudioSelector:
     @classmethod
     def INPUT_TYPES(cls):
@@ -79,13 +101,12 @@ class H3ContinuationAudioSelector:
                 "audio": ("AUDIO", {
                     "tooltip": "Full song or soundtrack AUDIO input.",
                 }),
+                "latent_image": ("LATENT", {
+                    "tooltip": "Connect directly from H3 FLF Continuation Schedule's LATENT output; the per-cycle FLF length is read automatically.",
+                }),
                 "cycles": ("INT", {
                     "default": 2, "min": 1, "max": 1000,
                     "tooltip": "Connect directly from H3 FLF Continuation Schedule's cycles output.",
-                }),
-                "window_frames": ("INT", {
-                    "default": 90, "min": 5, "max": 3600, "step": 17,
-                    "tooltip": "Per-cycle window length (5 + 17*n). Automatically overridden when latent_image is connected from H3 FLF Continuation Schedule.",
                 }),
                 "context_frames": ("INT", {
                     "default": 22, "min": 5, "max": 9999, "step": 17,
@@ -97,20 +118,20 @@ class H3ContinuationAudioSelector:
                 }),
             },
             "optional": {
+                "conditioning": ("CONDITIONING", {
+                    "tooltip": "Optional positive CONDITIONING from H3 FLF Continuation Schedule (or H3 Loop Closing Bridge); automatically syncs loop_all, custom per-transition lengths, and closing bridge extra frames.",
+                }),
                 "end_time": ("STRING", {
                     "default": "",
-                    "tooltip": "Optional explicit end time ('MM:SS.ms' or seconds). Leave blank to auto-calculate exact needed song duration from cycles, window, and context.",
+                    "tooltip": "Optional explicit end time ('MM:SS.ms' or seconds). Leave blank to auto-calculate exact needed song duration from the FLF schedule.",
                 }),
                 "loop_all": ("BOOLEAN", {
                     "default": False,
-                    "tooltip": "Match H3 FLF Continuation Schedule's loop_all toggle so duration reflects the trimmed loop length.",
-                }),
-                "latent_image": ("LATENT", {
-                    "tooltip": "Optional LATENT from H3 FLF Continuation Schedule; when connected, window_frames is read automatically from its video tensor.",
+                    "tooltip": "Match H3 FLF Continuation Schedule's loop_all toggle when conditioning is not connected.",
                 }),
                 "closing_extra_frames": ("INT", {
                     "default": 0, "min": -510, "max": 1020, "step": 17,
-                    "tooltip": "Match H3 Loop Closing Bridge's extra frames when extending or tightening the closing loop cycle.",
+                    "tooltip": "Match H3 Loop Closing Bridge's extra frames when conditioning is not connected.",
                 }),
             },
         }
@@ -120,31 +141,44 @@ class H3ContinuationAudioSelector:
     FUNCTION = "select"
     CATEGORY = "MiniMax H3 Experiments/continuation"
     DESCRIPTION = (
-        "Auto-slices a song to the exact duration needed by H3 Flow Continuation Sampler from "
-        "H3 FLF Continuation Schedule's cycles (and optional LATENT). Supports MM:SS.ms or decimal "
-        "seconds, optional explicit end_time cap, and direct preview/lossless muxing."
+        "Auto-slices a song to the exact duration needed by H3 Flow Continuation Sampler by reading "
+        "the FLF window length directly from H3 FLF Continuation Schedule's LATENT (and optional "
+        "CONDITIONING for automatic loop_all, custom_lengths, and closing-bridge sync)."
     )
 
     def select(
         self,
         audio,
+        latent_image,
         cycles=2,
-        window_frames=90,
         context_frames=22,
         start_time="0:00",
+        conditioning=None,
         end_time="",
         loop_all=False,
-        latent_image=None,
         closing_extra_frames=0,
     ):
-        if latent_image is not None:
-            video, _ = av_streams(latent_image)
-            window = frame_count(video)
-        else:
-            window = int(window_frames)
+        video, _ = av_streams(latent_image)
+        window = frame_count(video)
+
+        sources = _conditioning_sources(conditioning)
+        scheduled = any(source.get(SCHEDULE_KEY) for source in sources)
+        eff_loop_all = any(source.get(SCHEDULE_KEY, {}).get("loop_all", False) for source in sources) if scheduled else bool(loop_all)
+
+        cycle_windows = None
+        if scheduled:
+            context_fit = min(int(context_frames), window) if (int(cycles) == 1 and not eff_loop_all) else fit_flow_context(context_frames, window)
+            cycle_windows = resolve_cycle_windows(
+                sources, int(cycles), window, context_fit, loop_all=eff_loop_all, has_initial_history=False
+            )
 
         total_frames, snapped_context = continuation_total_frames(
-            window, cycles, context_frames, loop_all=loop_all, closing_extra_frames=closing_extra_frames
+            window,
+            cycles,
+            context_frames,
+            loop_all=eff_loop_all,
+            closing_extra_frames=closing_extra_frames,
+            cycle_windows=cycle_windows,
         )
         auto_duration = total_frames / float(FPS)
 
@@ -180,10 +214,14 @@ class H3ContinuationAudioSelector:
         if target_end_s > track_seconds + 1e-3:
             clipped_note = f" (track ended at {format_timecode(track_seconds)}; sampler will freely continue remaining {target_end_s - track_seconds:.2f}s)"
 
+        window_note = f"{window}f window"
+        if cycle_windows is not None and any(w != window for w in cycle_windows[:-1]):
+            window_note = f"custom windows ({min(cycle_windows)}-{max(cycle_windows)}f)"
+
         report = (
             f"Selected {format_timecode(start_s)} -> {format_timecode(start_s + actual_seconds)} "
             f"({actual_seconds:.2f}s, {mode}{clipped_note}).\n"
             f"Continuation plan: {total_frames} frames ({auto_duration:.2f}s @ 24 fps) — "
-            f"{cycles} cycles, {window}f window, {snapped_context}f context, loop_all={loop_all}."
+            f"{cycles} cycles, {window_note}, {snapped_context}f context, loop_all={eff_loop_all}."
         )
         return ({"waveform": sliced, "sample_rate": sample_rate}, total_frames, float(actual_seconds), snapped_context, report)

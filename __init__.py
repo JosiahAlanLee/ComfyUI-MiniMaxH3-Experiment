@@ -16,8 +16,10 @@ from .sampling.flow_continuation import (
 from .sampling.video_flow_sampler import H3VideoFlowSampler
 from .sampling.custom_sigmas import H3CustomSigmas
 from .sampling.bypass_lora import H3BypassLoRA
+from .sampling.masked_lora import H3MaskedLoRASplit
 from .sampling.modality_lora import H3ModalityLoRA
 from .sampling.selective_lora import H3SelectiveLoRA
+from .sampling.style_anchor import H3StyleAnchor
 from .sampling.replay import H3ReplayCapture, H3ReplayProbe
 from .sampling.rf_inversion import (
     H3AVLatentMix,
@@ -74,8 +76,10 @@ NODE_CLASS_MAPPINGS = {
     "H3ExperimentsAVLatentMix": H3AVLatentMix,
     "H3ExperimentsCustomSigmas": H3CustomSigmas,
     "H3ExperimentsBypassLoRA": H3BypassLoRA,
+    "H3ExperimentsMaskedLoRASplit": H3MaskedLoRASplit,
     "H3ExperimentsModalityLoRA": H3ModalityLoRA,
     "H3ExperimentsSelectiveLoRA": H3SelectiveLoRA,
+    "H3ExperimentsStyleAnchor": H3StyleAnchor,
     "H3ExperimentsLatentCompositeMasked": H3LatentCompositeMasked,
     "H3ExperimentsMaskedConditioningGuider": H3MaskedConditioningGuider,
     "H3ExperimentsRegionalAttentionGuider": H3RegionalAttentionGuider,
@@ -132,8 +136,10 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "H3ExperimentsAVLatentMix": "H3 AV Latent Mix / SLERP (Beta)",
     "H3ExperimentsCustomSigmas": "H3 Custom Sigmas",
     "H3ExperimentsBypassLoRA": "H3 Bypass LoRA Loader",
+    "H3ExperimentsMaskedLoRASplit": "H3 Masked LoRA Split (Beta)",
     "H3ExperimentsModalityLoRA": "H3 Modality LoRA (Beta)",
     "H3ExperimentsSelectiveLoRA": "H3 Selective LoRA (Beta)",
+    "H3ExperimentsStyleAnchor": "H3 Late-Block Style Anchor (Beta)",
     "H3ExperimentsLatentCompositeMasked": "H3 Latent Composite Masked",
     "H3ExperimentsMaskedConditioningGuider": "H3 Masked Conditioning Guider",
     "H3ExperimentsRegionalAttentionGuider": "H3 Regional Attention Guider (Beta)",
