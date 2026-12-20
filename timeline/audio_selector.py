@@ -11,7 +11,12 @@ _TIMECODE_RE = re.compile(r"^\s*(?:(\d+):)?(\d+):(\d+(?:\.\d+)?)\s*$")
 
 
 def parse_time_seconds(text, *, allow_blank=False, label="time"):
-    """Parse decimal seconds ('42.5') or timecode ('1:23.5', '0:01:23.5') into float seconds."""
+    """Parse float/int seconds, decimal seconds ('42.5'), or timecode ('1:23.5', '0:01:23.5') into float seconds."""
+    if isinstance(text, (int, float)) and not isinstance(text, bool):
+        val = float(text)
+        if not math.isfinite(val) or val < 0.0:
+            raise ValueError(f"{label} must be a non-negative number, got '{text}'.")
+        return val
     if text is None or str(text).strip() == "":
         if allow_blank:
             return None
@@ -112,9 +117,9 @@ class H3ContinuationAudioSelector:
                     "default": 22, "min": 5, "max": 9999, "step": 17,
                     "tooltip": "Carried overlap matching H3 Flow Continuation Sampler (5, 22, 39, ...).",
                 }),
-                "start_time": ("STRING", {
-                    "default": "0:00",
-                    "tooltip": "Start position in the song: accepts MM:SS(.ms) like '1:23.5' or decimal seconds like '83.5'.",
+                "start_time": ("FLOAT", {
+                    "default": 0.0, "min": 0.0, "max": 86400.0, "step": 0.1,
+                    "tooltip": "Start offset in seconds within the song (e.g. 60.0 for 1:00).",
                 }),
             },
             "optional": {
@@ -152,7 +157,7 @@ class H3ContinuationAudioSelector:
         latent_image,
         cycles=2,
         context_frames=22,
-        start_time="0:00",
+        start_time=0.0,
         conditioning=None,
         end_time="",
         loop_all=False,

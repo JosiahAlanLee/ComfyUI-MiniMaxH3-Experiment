@@ -188,6 +188,32 @@ class StyleAnchorTests(unittest.TestCase):
         out_v, _ = self._run_forward(patched, 0.92)
         torch.testing.assert_close(out_v, base_v, rtol=0, atol=0)
 
+    def test_chunked_execution_matches_unchunked_math(self):
+        orig_chunk = sa._STYLE_CHUNK_TOKENS
+        try:
+            for mode in sa.MODES:
+                for blend in sa.TEMPORAL_BLENDS:
+                    with self.subTest(mode=mode, temporal_blend=blend):
+                        patched = self.node.execute(
+                            self.patcher,
+                            mode=mode,
+                            strength=0.30,
+                            start_block=0,
+                            end_block=len(self.base.diffusion_model.blocks) - 1,
+                            start_sigma=1.0,
+                            end_sigma=0.88,
+                            adain_strength=0.15,
+                            temporal_blend=blend,
+                        ).result[0]
+                        sa._STYLE_CHUNK_TOKENS = 10**9
+                        ref_v, ref_a = self._run_forward(patched, 0.92, cond_mode="flf_pair")
+                        sa._STYLE_CHUNK_TOKENS = 7
+                        chk_v, chk_a = self._run_forward(patched, 0.92, cond_mode="flf_pair")
+                        torch.testing.assert_close(chk_v, ref_v, rtol=1e-5, atol=1e-5)
+                        torch.testing.assert_close(chk_a, ref_a, rtol=1e-5, atol=1e-5)
+        finally:
+            sa._STYLE_CHUNK_TOKENS = orig_chunk
+
 
 if __name__ == "__main__":
     unittest.main()

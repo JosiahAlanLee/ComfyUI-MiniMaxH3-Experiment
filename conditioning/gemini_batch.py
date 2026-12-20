@@ -13,6 +13,7 @@ import os
 from pathlib import Path
 import random
 from urllib.parse import quote
+from weakref import WeakKeyDictionary
 
 import aiohttp
 import comfy.model_management
@@ -45,6 +46,17 @@ GEMINI_DIRECT_RETRY_BASE_DELAY_S = 4.0
 GEMINI_DIRECT_RETRY_MAX_DELAY_S = 60.0
 GEMINI_DIRECT_RETRY_JITTER_RATIO = 0.2
 GEMINI_DIRECT_RETRY_AFTER_CAP_S = 120.0
+GEMINI_DIRECT_MAX_CONCURRENCY = 6
+_GEMINI_DIRECT_SEMAPHORES: WeakKeyDictionary = WeakKeyDictionary()
+
+
+def _direct_concurrency_semaphore():
+    loop = asyncio.get_running_loop()
+    sem = _GEMINI_DIRECT_SEMAPHORES.get(loop)
+    if sem is None:
+        sem = asyncio.Semaphore(GEMINI_DIRECT_MAX_CONCURRENCY)
+        _GEMINI_DIRECT_SEMAPHORES[loop] = sem
+    return sem
 GEMINI_DIRECT_MODELS = {
     "Gemini 3.8 Flash": ("gemini-3.8-flash", ["LOW", "MEDIUM", "HIGH"]),
     "Gemini 3.7 Flash": ("gemini-3.7-flash", ["LOW", "MEDIUM", "HIGH"]),
@@ -280,41 +292,42 @@ async def _call_gemini_api_direct(model_id, prompt, images, thinking_level, max_
     url = f"{GEMINI_API_BASE_URL}/{quote(model_id, safe='')}:generateContent"
     timeout = aiohttp.ClientTimeout(total=180)
     data = None
-    async with aiohttp.ClientSession(timeout=timeout) as session:
-        for attempt in range(1, GEMINI_DIRECT_RETRY_MAX_ATTEMPTS + 1):
-            headers = {"x-goog-api-key": await asyncio.to_thread(resolve_gemini_api_key)}
-            retry_delay = None
-            try:
-                async with session.post(url, headers=headers, json=body, allow_redirects=False) as resp:
-                    status = resp.status
-                    if 200 <= status < 300:
-                        data = await resp.json(content_type=None)
-                        break
-                    if status in GEMINI_DIRECT_RETRYABLE_STATUS_CODES and attempt < GEMINI_DIRECT_RETRY_MAX_ATTEMPTS:
-                        resp_headers = getattr(resp, "headers", None) or {}
-                        retry_after = _parse_retry_after(resp_headers.get("Retry-After"))
-                        retry_delay = _retry_delay_seconds(attempt, retry_after=retry_after)
+    async with _direct_concurrency_semaphore():
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            for attempt in range(1, GEMINI_DIRECT_RETRY_MAX_ATTEMPTS + 1):
+                headers = {"x-goog-api-key": await asyncio.to_thread(resolve_gemini_api_key)}
+                retry_delay = None
+                try:
+                    async with session.post(url, headers=headers, json=body, allow_redirects=False) as resp:
+                        status = resp.status
+                        if 200 <= status < 300:
+                            data = await resp.json(content_type=None)
+                            break
+                        if status in GEMINI_DIRECT_RETRYABLE_STATUS_CODES and attempt < GEMINI_DIRECT_RETRY_MAX_ATTEMPTS:
+                            resp_headers = getattr(resp, "headers", None) or {}
+                            retry_after = _parse_retry_after(resp_headers.get("Retry-After"))
+                            retry_delay = _retry_delay_seconds(attempt, retry_after=retry_after)
+                            logger.warning(
+                                "Google Gemini API returned HTTP %s for model '%s' (attempt %d/%d); retrying in %.1fs.",
+                                status, model_id, attempt, GEMINI_DIRECT_RETRY_MAX_ATTEMPTS, retry_delay,
+                            )
+                        else:
+                            suffix = f" after {attempt} attempts" if attempt > 1 else ""
+                            raise RuntimeError(f"Google Gemini API returned HTTP {status} for model '{model_id}'{suffix}.")
+                except (aiohttp.ClientError, TimeoutError, ValueError) as exc:
+                    if attempt < GEMINI_DIRECT_RETRY_MAX_ATTEMPTS:
+                        retry_delay = _retry_delay_seconds(attempt)
                         logger.warning(
-                            "Google Gemini API returned HTTP %s for model '%s' (attempt %d/%d); retrying in %.1fs.",
-                            status, model_id, attempt, GEMINI_DIRECT_RETRY_MAX_ATTEMPTS, retry_delay,
+                            "Google Gemini request failed (%s) for model '%s' (attempt %d/%d); retrying in %.1fs.",
+                            type(exc).__name__, model_id, attempt, GEMINI_DIRECT_RETRY_MAX_ATTEMPTS, retry_delay,
                         )
                     else:
                         suffix = f" after {attempt} attempts" if attempt > 1 else ""
-                        raise RuntimeError(f"Google Gemini API returned HTTP {status} for model '{model_id}'{suffix}.")
-            except (aiohttp.ClientError, TimeoutError, ValueError) as exc:
-                if attempt < GEMINI_DIRECT_RETRY_MAX_ATTEMPTS:
-                    retry_delay = _retry_delay_seconds(attempt)
-                    logger.warning(
-                        "Google Gemini request failed (%s) for model '%s' (attempt %d/%d); retrying in %.1fs.",
-                        type(exc).__name__, model_id, attempt, GEMINI_DIRECT_RETRY_MAX_ATTEMPTS, retry_delay,
-                    )
-                else:
-                    suffix = f" after {attempt} attempts" if attempt > 1 else ""
-                    raise RuntimeError(f"Google Gemini request failed{suffix}. Check the connection and model.") from None
-            finally:
-                headers.clear()
-            if retry_delay is not None:
-                await _sleep_retry_delay(retry_delay)
+                        raise RuntimeError(f"Google Gemini request failed{suffix}. Check the connection and model.") from None
+                finally:
+                    headers.clear()
+                if retry_delay is not None:
+                    await _sleep_retry_delay(retry_delay)
     return _extract_direct_response(data)
 
 
@@ -586,7 +599,7 @@ class H3GeminiFLFBatchAPI(io.ComfyNode):
 
         cycles = count if loop_all else count - 1
         results = graph.node("H3ExperimentsGeminiFLFResults", id="results", image_count=count,
-                             run_id=get_executing_context().prompt_id)
+                             run_id=get_executing_context().prompt_id, parallel=True)
         for index in range(cycles):
             following = (index + 1) % count
             pair_prompt = _compose_pair_prompt(
@@ -659,12 +672,27 @@ class H3GeminiFLFResults(io.ComfyNode):
                 io.Autogrow.Input("prompts", template=io.Autogrow.TemplateNames(
                     PairResult.Input("prompt", lazy=True),
                     names=[f"pair_{i}" for i in range(1, MAX_IMAGES + 1)], min=1)),
+                io.Boolean.Input("parallel", default=False, optional=True),
             ],
             outputs=_prompt_outputs(),
         )
 
     @classmethod
-    def check_lazy_status(cls, image_count, run_id, prompts):
+    def check_lazy_status(cls, image_count, run_id, prompts, parallel=False):
+        if parallel:
+            missing = []
+            for index in range(len(prompts)):
+                pair, key = prompts[f"pair_{index + 1}"]
+                if pair is None:
+                    missing.append(key)
+            if missing:
+                return missing
+            for index in range(len(prompts)):
+                pair, _ = prompts[f"pair_{index + 1}"]
+                if not pair.text.strip() or pair.text == "Empty response from Gemini model...":
+                    following = (index + 1) % image_count
+                    raise ValueError(f"Gemini returned no motion prompt for image {index + 1} to {following + 1}.")
+            return []
         for index in range(len(prompts)):
             pair, key = prompts[f"pair_{index + 1}"]
             if pair is None:
@@ -675,7 +703,7 @@ class H3GeminiFLFResults(io.ComfyNode):
         return []
 
     @classmethod
-    def execute(cls, image_count, run_id, prompts):
+    def execute(cls, image_count, run_id, prompts, parallel=False):
         pairs = [prompts[f"pair_{i + 1}"] for i in range(len(prompts))]
         generated_pairs = [pair for pair in pairs if pair.prompt_id == run_id]
         if any(pair.billing == "api_key" for pair in pairs):

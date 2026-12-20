@@ -40,6 +40,7 @@ TEMPORAL_BLENDS = (
     "linear",
 )
 _SIGMA_EPS = 1e-6
+_STYLE_CHUNK_TOKENS = 8192
 
 
 def _extract_spans(layout, anchor_source):
@@ -122,23 +123,49 @@ def _extract_temporal_spans(layout):
 def _gather_spans(tensor, spans):
     if len(spans) == 1:
         a, b = spans[0]
-        return tensor[a:b]
-    return torch.cat([tensor[a:b] for a, b in spans], dim=0)
+        return tensor[a:b].contiguous()
+    return torch.cat([tensor[a:b] for a, b in spans], dim=0).contiguous()
+
+
+def _apply_adain_inplace(video_feat, anchor_feat, strength, eps=1e-5):
+    """In-place chunked channel-wise AdaIN aligning attention output stats toward clean anchor tokens."""
+    alpha = max(0.0, min(1.0, float(strength)))
+    n = video_feat.shape[0]
+    if alpha <= 0.0 or n < 2 or anchor_feat.shape[0] < 2:
+        return
+    a_f = anchor_feat.float()
+    a_mean = a_f.mean(dim=0, keepdim=True)
+    a_std = a_f.std(dim=0, keepdim=True, unbiased=False).clamp_min(eps)
+    del a_f
+
+    d = video_feat.shape[1]
+    v_sum = torch.zeros((1, d), device=video_feat.device, dtype=torch.float32)
+    for i in range(0, n, _STYLE_CHUNK_TOKENS):
+        j = min(i + _STYLE_CHUNK_TOKENS, n)
+        v_sum.add_(video_feat[i:j].float().sum(dim=0, keepdim=True))
+    v_mean = v_sum / float(n)
+
+    v_sq = torch.zeros((1, d), device=video_feat.device, dtype=torch.float32)
+    for i in range(0, n, _STYLE_CHUNK_TOKENS):
+        j = min(i + _STYLE_CHUNK_TOKENS, n)
+        diff = video_feat[i:j].float() - v_mean
+        v_sq.add_(diff.square().sum(dim=0, keepdim=True))
+    v_std = (v_sq / float(n)).sqrt().clamp_min(eps)
+
+    scale = a_std / v_std
+    for i in range(0, n, _STYLE_CHUNK_TOKENS):
+        j = min(i + _STYLE_CHUNK_TOKENS, n)
+        chunk = video_feat[i:j]
+        c_f = chunk.float()
+        aligned = (c_f - v_mean) * scale + a_mean
+        chunk.copy_(torch.lerp(c_f, aligned, alpha).to(video_feat.dtype))
 
 
 def _apply_adain(video_feat, anchor_feat, strength, eps=1e-5):
     """Channel-wise AdaIN aligning attention output stats toward clean anchor tokens."""
-    alpha = max(0.0, min(1.0, float(strength)))
-    if alpha <= 0.0 or video_feat.shape[0] < 2 or anchor_feat.shape[0] < 2:
-        return video_feat
-    v_f = video_feat.float()
-    a_f = anchor_feat.float()
-    v_mean = v_f.mean(dim=0, keepdim=True)
-    v_std = v_f.std(dim=0, keepdim=True, unbiased=False).clamp_min(eps)
-    a_mean = a_f.mean(dim=0, keepdim=True)
-    a_std = a_f.std(dim=0, keepdim=True, unbiased=False).clamp_min(eps)
-    aligned = (v_f - v_mean) * (a_std / v_std) + a_mean
-    return torch.lerp(v_f, aligned, alpha).to(video_feat.dtype)
+    out = video_feat.clone()
+    _apply_adain_inplace(out, anchor_feat, strength, eps=eps)
+    return out
 
 
 def _apply_rms_rope(attn, q, k, rope_freqs, device):
@@ -159,11 +186,9 @@ def _apply_rms_rope(attn, q, k, rope_freqs, device):
     return q_n, k_n
 
 
-def _sdpa_style(q_sb, k_style, v_style, scale_t, n_video, d):
-    k_sb = k_style.transpose(0, 1).unsqueeze(0)
-    v_sb = v_style.transpose(0, 1).unsqueeze(0)
+def _sdpa_style(q_sb, k_sb, v_sb, scale_t, chunk_len, d):
     out = F.scaled_dot_product_attention(q_sb, k_sb, v_sb, scale=scale_t)
-    return out.squeeze(0).transpose(0, 1).reshape(n_video, d)
+    return out.squeeze(0).transpose(0, 1).reshape(chunk_len, d)
 
 
 def _style_attn_forward(
@@ -186,7 +211,8 @@ def _style_attn_forward(
 ):
     s = x.shape[0]
     d = attn.heads * attn.head_dim
-    q, k, v = attn.qkv_proj(x).split(d, dim=-1)
+    qkv = attn.qkv_proj(x)
+    q, k, v = qkv.split(d, dim=-1)
     v_3d = v.view(s, attn.heads, attn.head_dim)
     v0, v1 = video_span
     n_video = v1 - v0
@@ -200,17 +226,42 @@ def _style_attn_forward(
         and (latent_t * frame_rows == n_video)
     )
 
-    # Snapshot un-rotated Q_video and K_anchor BEFORE in-place RoPE for position-invariant style matching.
-    q_style = attn.q_norm(q[v0:v1].clone().view(n_video, attn.heads, attn.head_dim))
-    if use_temporal:
-        k_start_style = attn.k_norm(_gather_spans(k, start_spans).clone().view(-1, attn.heads, attn.head_dim))
-        v_start_style = _gather_spans(v_3d, start_spans)
-        k_end_style = attn.k_norm(_gather_spans(k, end_spans).clone().view(-1, attn.heads, attn.head_dim))
-        v_end_style = _gather_spans(v_3d, end_spans)
-    else:
-        k_anchor_raw = _gather_spans(k, anchor_spans).clone()
-        k_style = attn.k_norm(k_anchor_raw.view(-1, attn.heads, attn.head_dim))
-        v_style = _gather_spans(v_3d, anchor_spans)
+    alpha = max(0.0, min(1.0, float(strength)))
+
+    # Snapshot un-rotated Q_video and contiguous anchor KV BEFORE in-place RoPE for position-invariant
+    # style matching. Anchor tensors are detached copies (~20 MB) so the full qkv buffer can be freed
+    # immediately after main attention instead of staying pinned during style cross-attention.
+    q_style = None
+    k_start_sb = v_start_sb = k_end_sb = v_end_sb = k_style_sb = v_style_sb = None
+    if alpha > 0.0:
+        q_style = torch.empty((n_video, attn.heads, attn.head_dim), device=x.device, dtype=q.dtype)
+        for i in range(0, n_video, _STYLE_CHUNK_TOKENS):
+            j = min(i + _STYLE_CHUNK_TOKENS, n_video)
+            q_chunk = q[v0 + i : v0 + j].reshape(j - i, attn.heads, attn.head_dim)
+            q_style[i:j].copy_(attn.q_norm(q_chunk))
+        if use_temporal:
+            k_start_sb = (
+                attn.k_norm(_gather_spans(k, start_spans).view(-1, attn.heads, attn.head_dim))
+                .transpose(0, 1)
+                .unsqueeze(0)
+                .contiguous()
+            )
+            v_start_sb = _gather_spans(v_3d, start_spans).transpose(0, 1).unsqueeze(0).contiguous()
+            k_end_sb = (
+                attn.k_norm(_gather_spans(k, end_spans).view(-1, attn.heads, attn.head_dim))
+                .transpose(0, 1)
+                .unsqueeze(0)
+                .contiguous()
+            )
+            v_end_sb = _gather_spans(v_3d, end_spans).transpose(0, 1).unsqueeze(0).contiguous()
+        else:
+            k_style_sb = (
+                attn.k_norm(_gather_spans(k, anchor_spans).view(-1, attn.heads, attn.head_dim))
+                .transpose(0, 1)
+                .unsqueeze(0)
+                .contiguous()
+            )
+            v_style_sb = _gather_spans(v_3d, anchor_spans).transpose(0, 1).unsqueeze(0).contiguous()
 
     q_rot, k_rot = _apply_rms_rope(attn, q, k, rope_freqs, x.device)
 
@@ -227,26 +278,36 @@ def _style_attn_forward(
         skip_reshape=True,
         transformer_options=transformer_options,
     ).squeeze(0)
+    del qkv, q, k, v, q_rot, k_rot, v_3d, q_c, k_c, v_c
 
-    q_sb = q_style.transpose(0, 1).unsqueeze(0)
-    scale_t = (attn.head_dim ** -0.5) / max(0.1, float(temperature))
-    if use_temporal:
-        o_start = _sdpa_style(q_sb, k_start_style, v_start_style, scale_t, n_video, d)
-        o_end = _sdpa_style(q_sb, k_end_style, v_end_style, scale_t, n_video, d)
-        u = torch.linspace(0.0, 1.0, latent_t, device=x.device, dtype=torch.float32)
-        w = 0.5 * (1.0 - torch.cos(math.pi * u)) if temporal_blend == "cosine" else u
-        w_rows = w.view(latent_t, 1, 1).expand(latent_t, frame_rows, 1).reshape(n_video, 1)
-        o_style = torch.lerp(o_start.float(), o_end.float(), w_rows)
-    else:
-        o_style = _sdpa_style(q_sb, k_style, v_style, scale_t, n_video, d).float()
-
-    alpha = max(0.0, min(1.0, float(strength)))
     if alpha > 0.0:
-        out_main[v0:v1].copy_(torch.lerp(out_main[v0:v1].float(), o_style, alpha).to(out_main.dtype))
+        scale_t = (attn.head_dim ** -0.5) / max(0.1, float(temperature))
+        w_rows = None
+        if use_temporal:
+            u = torch.linspace(0.0, 1.0, latent_t, device=x.device, dtype=torch.float32)
+            w = 0.5 * (1.0 - torch.cos(math.pi * u)) if temporal_blend == "cosine" else u
+            w_rows = w.view(latent_t, 1, 1).expand(latent_t, frame_rows, 1).reshape(n_video, 1)
+        for i in range(0, n_video, _STYLE_CHUNK_TOKENS):
+            j = min(i + _STYLE_CHUNK_TOKENS, n_video)
+            chunk_len = j - i
+            q_sb = q_style[i:j].transpose(0, 1).unsqueeze(0).contiguous()
+            if use_temporal:
+                o_start = _sdpa_style(q_sb, k_start_sb, v_start_sb, scale_t, chunk_len, d)
+                o_end = _sdpa_style(q_sb, k_end_sb, v_end_sb, scale_t, chunk_len, d)
+                o_style = torch.lerp(o_start.float(), o_end.float(), w_rows[i:j])
+                del o_start, o_end
+            else:
+                o_style = _sdpa_style(q_sb, k_style_sb, v_style_sb, scale_t, chunk_len, d).float()
+            del q_sb
+            dst = out_main[v0 + i : v0 + j]
+            dst.copy_(torch.lerp(dst.float(), o_style, alpha).to(out_main.dtype))
+            del o_style
+        del q_style, k_start_sb, v_start_sb, k_end_sb, v_end_sb, k_style_sb, v_style_sb
+
     if mode == "style_attn_adain" and adain_strength > 0.0:
         adain_spans = list(start_spans) + list(end_spans) if use_temporal else anchor_spans
         anchor_o = _gather_spans(out_main, adain_spans)
-        out_main[v0:v1].copy_(_apply_adain(out_main[v0:v1], anchor_o, adain_strength))
+        _apply_adain_inplace(out_main[v0:v1], anchor_o, adain_strength)
 
     return attn.out_proj(out_main)
 

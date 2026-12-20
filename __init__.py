@@ -15,6 +15,8 @@ from .sampling.flow_continuation import (
 )
 from .sampling.video_flow_sampler import H3VideoFlowSampler
 from .sampling.custom_sigmas import H3CustomSigmas
+from .sampling.audio_cfg import H3AudioCFG
+from .sampling.audio_lora import H3AudioEnvelopeLoRA
 from .sampling.bypass_lora import H3BypassLoRA
 from .sampling.masked_lora import H3MaskedLoRASplit
 from .sampling.modality_lora import H3ModalityLoRA
@@ -75,6 +77,8 @@ NODE_CLASS_MAPPINGS = {
     "H3ExperimentsRFEditSampler": H3RFEditSampler,
     "H3ExperimentsAVLatentMix": H3AVLatentMix,
     "H3ExperimentsCustomSigmas": H3CustomSigmas,
+    "H3ExperimentsAudioCFG": H3AudioCFG,
+    "H3ExperimentsAudioEnvelopeLoRA": H3AudioEnvelopeLoRA,
     "H3ExperimentsBypassLoRA": H3BypassLoRA,
     "H3ExperimentsMaskedLoRASplit": H3MaskedLoRASplit,
     "H3ExperimentsModalityLoRA": H3ModalityLoRA,
@@ -135,6 +139,8 @@ NODE_DISPLAY_NAME_MAPPINGS = {
     "H3ExperimentsRFEditSampler": "H3 RF Edit / Motion Transfer Sampler (Beta)",
     "H3ExperimentsAVLatentMix": "H3 AV Latent Mix / SLERP (Beta)",
     "H3ExperimentsCustomSigmas": "H3 Custom Sigmas",
+    "H3ExperimentsAudioCFG": "H3 Audio-CFG Guidance (Beta)",
+    "H3ExperimentsAudioEnvelopeLoRA": "H3 Audio-Envelope LoRA (Beta)",
     "H3ExperimentsBypassLoRA": "H3 Bypass LoRA Loader",
     "H3ExperimentsMaskedLoRASplit": "H3 Masked LoRA Split (Beta)",
     "H3ExperimentsModalityLoRA": "H3 Modality LoRA (Beta)",

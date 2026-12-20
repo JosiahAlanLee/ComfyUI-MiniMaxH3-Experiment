@@ -1128,12 +1128,12 @@ class H3FlowContinuationSampler:
         song_latent = None
         song_origin_tick = 0
         song_end_tick = 0
+        if external_seed_history:
+            total_end_frame = state["frames"] + sum(w - context for w in cycle_windows)
+        else:
+            total_end_frame = cycle_windows[0] + sum(w - context for w in cycle_windows[1:]) if cycle_windows else window
         if song_audio is not None and cycles > completed:
             first_start_frame = (state["frames"] - context) if state is not None else 0
-            if external_seed_history:
-                total_end_frame = state["frames"] + sum(w - context for w in cycle_windows)
-            else:
-                total_end_frame = cycle_windows[0] + sum(w - context for w in cycle_windows[1:])
             first_tick = audio_tick(first_start_frame)
             last_tick = audio_tick(total_end_frame)
             song_latent, song_origin_tick, song_end_tick = encode_song_span_chunked(
@@ -1296,6 +1296,10 @@ class H3FlowContinuationSampler:
                         else partial(offset_positions, start_frame=start)
                     )
                     current_guider.model_patcher.add_wrapper_with_key(WrappersMP.DIFFUSION_MODEL, "h3_continuation_clock", clock_fn)
+
+                cycle_to = current_guider.model_options.setdefault("transformer_options", {})
+                cycle_to["h3_continuation_start_frame"] = int(start)
+                cycle_to["h3_continuation_total_frames"] = int(total_end_frame)
 
                 current_noise = copy.copy(noise)
                 current_noise.seed = (noise.seed + index) % (2**64)

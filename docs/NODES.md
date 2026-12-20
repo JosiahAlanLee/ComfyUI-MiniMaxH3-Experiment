@@ -32,6 +32,33 @@ conversion stays aligned with the chosen curve:
 - **I2V - Surreal (shift 7, 1.0 anchor)** (`shift_video = 7.0`, `shift_audio = 3.0`)
 - **I2V - Safe Surreal (shift 8, 1.0 anchor)** (`shift_video = 8.0`, `shift_audio = 3.0`)
 
+## H3 Audio-Envelope LoRA & H3 Audio-CFG Guidance (Beta)
+
+Two zero-training audio-reactive nodes under **MiniMax H3 Experiments / sampling** that work
+independently or stacked together, keep **SageAttention** active at full speed, and preserve
+INT8/NVFP4 quantized weights:
+
+- **H3 Audio-Envelope LoRA (Beta)** (`H3ExperimentsAudioEnvelopeLoRA`): extracts a 24 fps
+  beat/onset/bass/RMS envelope (`onset_bass`, `onset_full`, `bass_energy`, `rms_energy`, or
+  `hybrid`) from an input `AUDIO` track, applies optional anticipation lead (`attack_frames`),
+  exponential release (`decay_frames`), and sharpness (`gamma`), peak-pools onto H3's repeating
+  `(1, 4, 4, 4, 4)` latent frame grid, and scales a float-bypass LoRA per latent frame from
+  `base_strength` (quiet) to `peak_strength` (beat hits) inside `[end_sigma, start_sigma]`.
+  Outputs `model`, a diagnostic `envelope_preview` chart (`IMAGE`), and a `report` string.
+- **H3 Audio-CFG Guidance (Beta)** (`H3ExperimentsAudioCFG`): hooks `WrappersMP.APPLY_MODEL`
+  (outside `MiniMaxH3Model`'s block compiler) to run a conditional vs. unconditional audio pass
+  only inside `[end_sigma, start_sigma]` (default `1.0 → 0.75`) and amplify audio-driven video
+  velocity (`d_uncond + audio_cfg * (d_cond - d_uncond)`) with optional velocity std rescaling
+  (`cfg_rescale = 0.7`) so locked pixels stay exact and Turbo contrast never blows out.
+  - **`uncond_mode = silence`** contrasts the song against clean H3 Audio-VAE silence (amplifies
+    both musical energy and beat hits).
+  - **`uncond_mode = time_reversed`** contrasts the song against its time-reversed latent
+    (cancels average loudness to isolate beat timing; works without `audio_vae` when audio is
+    already locked by `H3 Flow Continuation Sampler`).
+  - Connect optional `audio` + `audio_vae` directly for single-clip I2V/FLF2V/T2V workflows
+    (clean song latent is injected on every step and written cleanly to the output audio stream;
+    wire original `audio` to `CreateVideo` for lossless audio).
+
 ## H3 Late-Block Style Anchor (Beta)
 
 **H3 Late-Block Style Anchor (Beta)** (`H3ExperimentsStyleAnchor`, under **MiniMax H3 Experiments / sampling**)
@@ -386,8 +413,8 @@ before sampling (for `PreviewAudio`, lossless muxing, or direct input into
   so the FLF window length is read automatically (no separate song-window knob to keep in sync),
   and optionally connect **`conditioning`** to automatically sync **`loop_all`**,
   **`custom_lengths`**, and **`H3 Loop Closing Bridge`** extra frames.
-- Plug in your song **`AUDIO`**, match `context_frames`, and type **`start_time`** in either
-  `MM:SS(.ms)` (`1:23.5`) or decimal seconds (`83.5`).
+- Plug in your song **`AUDIO`**, match `context_frames`, and set **`start_time`** in
+  seconds (float, e.g. `60.0` for `1:00`).
 - Leave **`end_time`** blank to auto-slice the exact total duration needed
   (`window + (cycles - 1) * (window - context)`, custom per-cycle sums, or the exact trimmed loop
   duration when `loop_all` is on), or enter an explicit `end_time` to cut the

@@ -387,7 +387,7 @@ class GeminiBatchAPITests(unittest.IsolatedAsyncioTestCase):
         @asynccontextmanager
         async def post(url, *, headers, json, allow_redirects):
             self.assertFalse(allow_redirects)
-            self.assertEqual(headers, {"x-goog-api-key": f"test-key-{len(calls)}"})
+            self.assertTrue(headers.get("x-goog-api-key", "").startswith("test-key-"))
             self.assertNotIn("test-key-", url + str(json))
             pair = tuple(json["contents"][0]["parts"][1:])
             config = json["generationConfig"].get("thinkingConfig", {})
@@ -444,6 +444,45 @@ class GeminiBatchAPITests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(out3[0], "motion 1->2")
             self.assertTrue(calls[-1][0].endswith("/gemini-3.1-pro-preview:generateContent"))
             self.assertEqual(calls[-1][1:], (None, (1, 2)))
+
+    async def test_api_key_batch_runs_pairs_in_parallel_and_preserves_cache(self):
+        in_flight = 0
+        max_in_flight = 0
+        calls = 0
+
+        @asynccontextmanager
+        async def post(url, *, headers, json, allow_redirects):
+            nonlocal in_flight, max_in_flight, calls
+            calls += 1
+            in_flight += 1
+            max_in_flight = max(max_in_flight, in_flight)
+            try:
+                await asyncio.sleep(0.08)
+                pair = tuple(json["contents"][0]["parts"][1:])
+                yield SimpleNamespace(status=200, json=AsyncMock(return_value={
+                    "candidates": [{"content": {"parts": [{"text": f"parallel {pair[0]}->{pair[1]}"}]}}],
+                    "usageMetadata": {"totalTokenCount": 250},
+                }))
+            finally:
+                in_flight -= 1
+
+        graph = self.api_workflow(count=4, loop=True)
+        engine = executor()
+        with (
+            patch.dict(os.environ, {"GEMINI_API_KEY": "parallel-key"}),
+            patch.object(self.mod, "_encode_image_part", side_effect=lambda t: int(t.item())),
+            patch.object(self.mod.aiohttp, "ClientSession") as session,
+        ):
+            session.return_value.__aenter__.return_value = SimpleNamespace(post=post)
+            out1 = await self.run_graph(graph, engine)
+            self.assertEqual(out1[:4], ["parallel 1->2", "parallel 2->3", "parallel 3->4", "parallel 4->1"])
+            self.assertEqual(calls, 4)
+            self.assertGreaterEqual(max_in_flight, 2, "Expected concurrent in-flight API calls")
+
+            # Re-running with identical images hits per-pair cache with 0 new API calls.
+            out2 = await self.run_graph(graph, engine)
+            self.assertEqual(out2[:4], out1[:4])
+            self.assertEqual(calls, 4)
 
     async def test_bws_failure_never_falls_back_or_posts(self):
         provider = Mock()
@@ -644,7 +683,7 @@ class GeminiBatchAPITests(unittest.IsolatedAsyncioTestCase):
             session.return_value.__aenter__.return_value = SimpleNamespace(post=post)
             out1 = await self.run_graph(graph, engine)
             self.assertEqual(len(calls), 4)
-            self.assertEqual(calls, [
+            self.assertCountEqual(calls, [
                 ((1, 2), "Describe the transition.\n\nUSER INPUT:\nCrane up over the spout"),
                 ((2, 3), "Describe the transition."),
                 ((3, 4), "Describe the transition."),
@@ -733,7 +772,7 @@ class GeminiBatchAPITests(unittest.IsolatedAsyncioTestCase):
             session.return_value.__aenter__.return_value = SimpleNamespace(post=post)
             out = await self.run_graph(graph)
         # Pair 1: Clip 1 f55 -> Still 2 f0; Pair 2: Still 2 f0 -> Clip 3 f0; Loop: Clip 3 f38 -> Clip 1 f0.
-        self.assertEqual(seen_pairs, [(1055, 2000), (2000, 3000), (3038, 1000)])
+        self.assertCountEqual(seen_pairs, [(1055, 2000), (2000, 3000), (3038, 1000)])
         self.assertEqual(out[:3], ["bridge 1055->2000", "bridge 2000->3000", "bridge 3038->1000"])
 
         # _check_schedule also catches mismatches against H3ExperimentsVideoFlowSchedule.

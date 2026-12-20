@@ -36,7 +36,11 @@ class AudioSelectorTests(unittest.TestCase):
         self.assertNotIn("window_frames", inputs["optional"])
         self.assertIn("latent_image", inputs["required"])
         self.assertIn("conditioning", inputs["optional"])
+        self.assertEqual(inputs["required"]["start_time"][0], "FLOAT")
+        self.assertEqual(inputs["required"]["start_time"][1]["default"], 0.0)
 
+        self.assertAlmostEqual(mod.parse_time_seconds(0.0), 0.0)
+        self.assertAlmostEqual(mod.parse_time_seconds(60.5), 60.5)
         self.assertAlmostEqual(mod.parse_time_seconds("0:00"), 0.0)
         self.assertAlmostEqual(mod.parse_time_seconds("42.5"), 42.5)
         self.assertAlmostEqual(mod.parse_time_seconds("1:23.5"), 83.5)
@@ -51,7 +55,7 @@ class AudioSelectorTests(unittest.TestCase):
         # Linear: 7 cycles @ 90f window (auto-read from latent_image!), 22f context -> 90 + 6*68 = 498 frames = 20.75s
         sliced, frames, secs, ctx, report = self.node.select(
             self.song, self.latent(90), cycles=7, context_frames=22,
-            start_time="0:30", end_time="", loop_all=False,
+            start_time=30.0, end_time="", loop_all=False,
         )
         self.assertEqual(frames, 498)
         self.assertEqual(ctx, 22)
@@ -62,7 +66,7 @@ class AudioSelectorTests(unittest.TestCase):
         # Loop: 8 cycles @ 90f window, 22f context -> closing_window=124 -> raw=600, trimmed=578 frames = 24.0833s
         sliced_loop, l_frames, l_secs, l_ctx, _ = self.node.select(
             self.song, self.latent(90), cycles=8, context_frames=22,
-            start_time="1:00.5", end_time="", loop_all=True,
+            start_time=60.5, end_time="", loop_all=True,
         )
         self.assertEqual(l_frames, 578)
         self.assertEqual(l_ctx, 22)
@@ -72,7 +76,7 @@ class AudioSelectorTests(unittest.TestCase):
         # Loop @ 73f window, 22f context, 8 cycles -> closing_window=107 -> raw=464, trimmed=442 frames = 18.4167s
         _, f73, s73, _, _ = self.node.select(
             self.song, self.latent(73), cycles=8, context_frames=22,
-            start_time="0", loop_all=True,
+            start_time=0.0, loop_all=True,
         )
         self.assertEqual(f73, 442)
         self.assertAlmostEqual(s73, 442 / 24.0, places=4)
@@ -80,11 +84,11 @@ class AudioSelectorTests(unittest.TestCase):
         # Loop @ 56f window, 22f context, 8 cycles with closing_extra_frames=+34 -> closing_window=124 -> +34f total
         _, f56_base, _, _, _ = self.node.select(
             self.song, self.latent(56), cycles=8, context_frames=22,
-            start_time="0", loop_all=True, closing_extra_frames=0,
+            start_time=0.0, loop_all=True, closing_extra_frames=0,
         )
         _, f56_ext, _, _, _ = self.node.select(
             self.song, self.latent(56), cycles=8, context_frames=22,
-            start_time="0", loop_all=True, closing_extra_frames=34,
+            start_time=0.0, loop_all=True, closing_extra_frames=34,
         )
         self.assertEqual(f56_base, 306)
         self.assertEqual(f56_ext, 340)
@@ -92,15 +96,15 @@ class AudioSelectorTests(unittest.TestCase):
         # Non-loop @ 56f window, 22f context, 7 cycles -> default 56+6*34=260; +34 -> 294; -17 -> 243
         _, nl_base, _, _, _ = self.node.select(
             self.song, self.latent(56), cycles=7, context_frames=22,
-            start_time="0", loop_all=False, closing_extra_frames=0,
+            start_time=0.0, loop_all=False, closing_extra_frames=0,
         )
         _, nl_ext, _, _, _ = self.node.select(
             self.song, self.latent(56), cycles=7, context_frames=22,
-            start_time="0", loop_all=False, closing_extra_frames=34,
+            start_time=0.0, loop_all=False, closing_extra_frames=34,
         )
         _, nl_short, _, _, _ = self.node.select(
             self.song, self.latent(56), cycles=7, context_frames=22,
-            start_time="0", loop_all=False, closing_extra_frames=-17,
+            start_time=0.0, loop_all=False, closing_extra_frames=-17,
         )
         self.assertEqual(nl_base, 260)
         self.assertEqual(nl_ext, 294)
@@ -116,7 +120,7 @@ class AudioSelectorTests(unittest.TestCase):
         ]]
         _, frames, secs, ctx, report = self.node.select(
             self.song, self.latent(56), cycles=4, context_frames=22,
-            start_time="0:00", conditioning=cond, loop_all=False,
+            start_time=0.0, conditioning=cond, loop_all=False,
         )
         self.assertEqual(ctx, 22)
         self.assertEqual(frames, 170)
@@ -128,7 +132,7 @@ class AudioSelectorTests(unittest.TestCase):
         # Cap at 10s when continuation wants 20.75s
         sliced, frames, secs, _, report = self.node.select(
             self.song, self.latent(90), cycles=7, context_frames=22,
-            start_time="0:20", end_time="0:30", loop_all=False,
+            start_time=20.0, end_time="0:30", loop_all=False,
         )
         self.assertEqual(frames, 498)
         self.assertAlmostEqual(secs, 10.0, places=4)
@@ -137,14 +141,14 @@ class AudioSelectorTests(unittest.TestCase):
         # Start near end of 120s track (only 5s left)
         sliced_short, _, secs_short, _, report_short = self.node.select(
             self.song, self.latent(90), cycles=7, context_frames=22,
-            start_time="1:55", end_time="", loop_all=False,
+            start_time=115.0, end_time="", loop_all=False,
         )
         self.assertAlmostEqual(secs_short, 5.0, places=4)
         self.assertIn("track ended at", report_short)
 
         # Past end of track raises clearly
         with self.assertRaises(ValueError):
-            self.node.select(self.song, self.latent(90), cycles=2, context_frames=22, start_time="2:05")
+            self.node.select(self.song, self.latent(90), cycles=2, context_frames=22, start_time=125.0)
 
 
 if __name__ == "__main__":

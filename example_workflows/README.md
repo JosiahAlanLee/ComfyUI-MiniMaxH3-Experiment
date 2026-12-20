@@ -75,6 +75,24 @@ Reference-time curves change the supplied reference tensor along time. They do
 not guarantee that generated events occur at the same times. Neither example
 performs semantic token alignment or motion matching between input clips.
 
+## Anim2D motion LoRA
+
+`H3_Anim2D_Lora_Basic_Workflow.json` pairs the
+[Anim2D Motion V1 768 LoRA](https://huggingface.co/kentskooking/MiniMax-H3-Motion-LoRAs)
+(`H3_Anim2D_Motion_V1_768.safetensors`, active `1.0 → 0.82`)
+and 8-step FL2V Turbo LoRA inside a compact `H3 Anim2D Sampler` subgraph with
+`H3ExperimentsCustomSigmas` (`I2V - Surreal`, 8 steps, `er_sde`),
+`H3ExperimentsVideoLength` (`107` frames), `ResolutionSelector` (`3:4`, `0.4 MP`),
+and an unbypassed `Late-Block Style Anchor (Beta)` group (`strength = 0.6`,
+blocks `12–32`, `1.0 → 0.88`, `temporal_blend = linear`).
+
+- Start prompts with `Anim2D, ` for full 2D motion strength.
+- `First Frame (Optional)` and `Last Frame (Optional)` are empty and bypassed by
+  default (pre-wired for T2V out of the box; upload image(s) and un-bypass with
+  `Ctrl+B` for I2V or FLF2V).
+- `Sage Attention` and `Fast Preview` (`ComfyUI-KJNodes`) are bypassed by
+  default so only this pack is required.
+
 ## AnimateDiff V2 LoRA
 
 `H3_AnimateDiff_Lora_Basic_Workflow.json` pairs the
