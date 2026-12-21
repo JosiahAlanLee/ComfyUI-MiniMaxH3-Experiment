@@ -115,6 +115,32 @@ instructions, and a resolution/frame-count reference.
 - Needs only this pack; `ModelPreviewOverrideKJ` (`ComfyUI-KJNodes` +
   `taeh3.safetensors`) is optional and can be bypassed or deleted.
 
+## Audio-reactive multi-image flow loop
+
+`H3_Multi_Image_Flow_Audio_Reactive.json` extends the Multi-Image Flow loop with
+**`H3 Audio-Envelope LoRA (Beta)`**, **`H3 Audio-CFG Guidance (Beta)`**, and
+`Load Song` (`LoadAudio` + internal `H3 Continuation Audio Selector`) so music
+drives motion directly across a seamless loop.
+
+- Requires the [Anim2D Motion V1 768 LoRA](https://huggingface.co/kentskooking/MiniMax-H3-Motion-LoRAs)
+  (`H3_Anim2D_Motion_V1_768.safetensors`, trigger `Anim2D, `), modulated per
+  latent frame from `1.0 → 2.5` (`feature = hybrid`, `gamma = 1.75`, `decay = 4`,
+  active `1.0 → 0.75` sigma) while the Sampler subgraph's static motion LoRA
+  strength stays `0.0`.
+- Starts with 4 connected keyframes (`length = 124`, `context_frames = 22`,
+  `loop_all = true` → `408`-frame / `17s` seamless loop) plus 4 optional bypassed
+  image loaders (`Images 5 through 8`) ready to un-bypass and connect if you
+  raise `number of images` up to `8`.
+- Upload an MP3/WAV in **Load Song** inside the teal `Audio-Reactive (Beta)`
+  group and set `Song start (s)` on the `H3 Flow Continuation Sampler` subgraph
+  (`Song end` auto-calculates when blank). `Beat Envelope Preview` charts the
+  extracted beat curve.
+- `H3 Audio-CFG Guidance (Beta)` defaults to `audio_cfg = 2.5`,
+  `uncond_mode = time_reversed`, `1.0 → 0.75` sigma, `cfg_rescale = 0.7` (leave
+  its `audio` input unconnected; safe to bypass).
+- Needs only this pack (`ComfyUI-KJNodes` live preview and SageAttention are
+  bypassed by default).
+
 ## Multi-image continuous flow loop
 
 Two companion 8-image seamless loop workflows built around

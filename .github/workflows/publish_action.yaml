@@ -15,13 +15,61 @@ jobs:
   publish-node:
     name: Publish Custom Node to registry
     runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
       - name: Check out code
         uses: actions/checkout@v4
         with:
           persist-credentials: false
+      # Use the runner's tomllib before the registry action selects Python 3.10.
+      - name: Read version from pyproject.toml
+        id: version
+        shell: python3 -I {0}
+        run: |
+          import os
+          import tomllib
+
+          with open("pyproject.toml", "rb") as project:
+              version = tomllib.load(project)["project"]["version"]
+          if not isinstance(version, str) or not version or any(c.isspace() for c in version):
+              raise ValueError("Invalid project.version in pyproject.toml")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print(f"version={version}", file=output)
       - name: Publish Custom Node
         uses: Comfy-Org/publish-node-action@d2366e7abb6ab16f3bb03e3520ae25c8cf749bc9 # main
         with:
           skip_checkout: 'true'
           personal_access_token: ${{ secrets.REGISTRY_ACCESS_TOKEN }}
+
+  github-release:
+    name: Create GitHub Release
+    needs: publish-node
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    concurrency: github-release-v${{ needs.publish-node.outputs.version }}
+    steps:
+      - name: Create release if missing
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.publish-node.outputs.version }}
+        run: |
+          tag="v${VERSION:?Missing project version}"
+          released_tags=$(gh api --paginate "repos/$GH_REPO/releases?per_page=100" --jq '.[].tag_name')
+          if grep -Fxq -- "$tag" <<< "$released_tags"; then
+            echo "Release $tag already exists. Skipping."
+            exit 0
+          fi
+
+          # GitHub ignores --target if the tag already exists.
+          tagged_sha=$(gh api --paginate "repos/$GH_REPO/tags?per_page=100" \
+            --jq '.[] | [.name, .commit.sha] | @tsv' | awk -v tag="$tag" '$1 == tag {print $2}')
+          if [[ -n "$tagged_sha" && "$tagged_sha" != "$GITHUB_SHA" ]]; then
+            echo "::error::Tag $tag already points to $tagged_sha instead of $GITHUB_SHA."
+            exit 1
+          fi
+
+          gh release create "$tag" --target "$GITHUB_SHA" --title "$tag" --generate-notes
