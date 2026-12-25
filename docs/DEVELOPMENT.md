@@ -264,3 +264,16 @@ When moving code, update relative imports and test module paths together. Keep
 root registration, node schemas, browser asset paths, and example workflows
 stable. Backend changes take effect after ComfyUI restarts; coordinate that
 restart with the user after active jobs finish.
+
+### Moving video guides
+
+For scripted H3 flow sampling, call `guided_window(guide, previous)` in
+`sampling/guided_window.py` with the current BCTHW guide and the previous
+sampled video (None on the first call). Use the returned video and mask in
+the video portion of the AV input. Keep audio handling separate. The default
+7 ticks cover 22 frames. Shift a 124-frame guide by 102 frames (30 ticks)
+each time, including noise slices and the audio conditioning timeline.
+Append sampled video via `append_window(timeline, sampled)` from the second
+window onward. Decode the assembled timeline once. The overlap must be
+identical, so any drift raises an error before decoding. This helper does
+not change existing node defaults or infer camera alignment.
