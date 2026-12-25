@@ -2,7 +2,8 @@ import unittest
 
 import torch
 
-from sampling.guided_window import append_window, guided_window
+import test_masked_guider as harness  # Load the pack under its test namespace.
+from h3_guider_test.sampling.guided_window import append_window, guided_window
 
 
 class GuidedWindowTests(unittest.TestCase):
@@ -27,5 +28,7 @@ class GuidedWindowTests(unittest.TestCase):
         for context in (0, 6, 37):
             with self.assertRaises(ValueError):
                 guided_window(x, x, context=context)
+            with self.assertRaises(ValueError):
+                append_window(x, x, context=context)
         with self.assertRaises(ValueError):
             append_window(x, x + 1)

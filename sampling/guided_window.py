@@ -26,7 +26,7 @@ def guided_window(guide, previous=None, *, context=7, denoise=0.90):
 
 def append_window(timeline, sampled, *, context=7):
     """Join once, rejecting a sampler that changed the locked video."""
-    if not 0 < context < sampled.size(2) or not torch.equal(
+    if not 0 < context < sampled.size(2) or context % 5 != 2 or not torch.equal(
             timeline[:, :, -context:], sampled[:, :, :context]):
         raise ValueError("Missing or modified locked context")
     return torch.cat((timeline, sampled[:, :, context:]), dim=2)
