@@ -51,12 +51,15 @@ from .conditioning.flf_motion import H3FLFMotionContinuity
 from .timeline.virtual_head_start import H3VirtualHeadStart
 from .timeline.timeline_offset import H3GeneratedTimelineOffset
 from .timeline.video_length import MiniMaxVideoLength
+from .timeline.finishing import H3DecodeCleanup, H3ShiftBlend
 from .timeline.loop_output import H3LoopOutputTrim
 from .timeline.audio_selector import H3ContinuationAudioSelector
 
 WEB_DIRECTORY = "./web"
 
 NODE_CLASS_MAPPINGS = {
+    "H3ExperimentsShiftBlend": H3ShiftBlend,
+    "H3ExperimentsDecodeCleanup": H3DecodeCleanup,
     "H3ExperimentsSegmentChainSampler": H3SegmentChainSampler,
     "H3ExperimentsSegmentReview": H3SegmentReview,
     "H3ExperimentsFLFClipBatchSampler": H3FLFClipBatchSampler,
@@ -119,6 +122,8 @@ NODE_CLASS_MAPPINGS = {
     "H3ExperimentsContinuationAudioSelector": H3ContinuationAudioSelector,
 }
 NODE_DISPLAY_NAME_MAPPINGS = {
+    "H3ExperimentsShiftBlend": "H3 Shift Blend (Beta)",
+    "H3ExperimentsDecodeCleanup": "H3 Decode Cleanup (Beta)",
     "H3ExperimentsSegmentChainSampler": "H3 Segment Chain Sampler (Beta)",
     "H3ExperimentsSegmentReview": "H3 Segment Review (Beta)",
     "H3ExperimentsFLFClipBatchSampler": "H3 FLF Clip Batch Sampler (Beta)",

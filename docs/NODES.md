@@ -1237,3 +1237,43 @@ the loader resolution and frame sampling identical to the generation workflow
 when choosing widths. Copy the settings to H3 Mask Profile afterward. The
 preview shows spatial mask weights before the guider's latent resizing, temporal
 grouping, and conditioning-strength normalization.
+
+## Finishing decoded H3 shots
+
+Connect **VAE Decode → H3 Decode Cleanup (Beta) → video export**. Keep the native
+pixel size and frame rate through cleanup. Process one continuous shot at a time.
+Both nodes take floating point RGB IMAGE batches and preserve timing. Route audio
+directly to export.
+
+**H3 Decode Cleanup** estimates how much edge contrast varies across a 16-pixel
+cycle and how much motion varies across a 17-frame cycle. Set either strength
+to zero to disable that correction. Try lowering pulse on percussion cuts or
+deliberate strobes and grid on repeating textures. The estimator can mistake
+intentional patterns for artifacts. It skips pulse below 69 frames, grid on
+axes shorter than 96 pixels, and all correction below 48 pixels on either axis.
+Long shots interpolate between estimates every 144 frames. The CPU estimates
+corrections from luminance, so GPU inputs incur transfers.
+
+**H3 Shift Blend** optionally goes before cleanup. It requires four aligned
+decodes of the same latents from a decoder that exposes spatial attention shifts.
+Stock VAE Decode does not provide this control. Leave this node out for a single
+decode. Translating the finished images will produce double edges.
+
+For the [CrispVAE reference implementation](https://github.com/dheeai/ComfyUI-H3-CrispVAE/tree/d5081eaeb163af01731e9fee29011d79420e901a),
+the experiment varied the two alternating spatial shifts in geometry construction.
+Use the same shift along both axes and keep the temporal shifts unchanged.
+
+| Input | Alternating spatial shifts in tokens |
+| --- | --- |
+| offset_0 | 0, 8 |
+| offset_32 | 2, 10 |
+| offset_64 | 4, 12 |
+| offset_96 | 6, 14 |
+
+Rebuild geometry per pair or include the pair in the decoder cache key. Match
+the temporal context, crop and frame order across passes. Set crop_top and
+crop_left to the number of pixels removed before blending (for example 2 and 0
+when cropping 544 rows symmetrically to 540). The node weights pixels by their
+distance from window boundaries, then normalizes the weights. It does not load
+weights or modify the external decoder. Budget for four input batches plus the
+result. Blending can run in small matching batches before joining for cleanup.
